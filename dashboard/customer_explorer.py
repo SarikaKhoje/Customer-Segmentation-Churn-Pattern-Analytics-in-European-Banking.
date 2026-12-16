@@ -1,0 +1,123 @@
+"""Page 7: Privacy-Safe Customer Explorer dashboard view."""
+
+from __future__ import annotations
+
+import pandas as pd
+import streamlit as st
+
+from dashboard.theme import mask_customer_id
+from security.audit import log_audit_event
+from security.authz import ROLE_MANAGER, can_perform_action
+from security.upload_guard import sanitize_dataframe_for_export
+from src.kpi_calculator import calculate_overall_kpis
+from src.preprocessing import AGE_SEGMENT_ORDER, BALANCE_SEGMENT_ORDER, TENURE_SEGMENT_ORDER
+
+
+def render_customer_explorer_page(
+    df: pd.DataFrame,
+    user_id: str = "system",
+    user_role: str = ROLE_MANAGER,
+    correlation_id: str | None = None,
+) -> None:
+    """Render interactive multi-filter customer table with masked identifiers."""
+    st.header("Customer Explorer")
+    st.caption(
+        "Filter customer cohorts across geography, demographics, tenure, balance, and churn status. "
+        "Personal surnames are excluded and Customer IDs are masked to protect customer privacy."
+    )
+
+    f1, f2, f3 = st.columns(3)
+    with f1:
+        geo_options = sorted(df["Geography"].unique().tolist())
+        selected_geos = st.multiselect("Geography", options=geo_options, default=geo_options)
+
+        gender_options = sorted(df["Gender"].unique().tolist())
+        selected_genders = st.multiselect("Gender", options=gender_options, default=gender_options)
+
+    with f2:
+        age_options = [grp for grp in AGE_SEGMENT_ORDER if grp in set(df["age_group"].astype(str))]
+        selected_ages = st.multiselect("Age Group", options=age_options, default=age_options)
+
+        tenure_options = [
+            seg for seg in TENURE_SEGMENT_ORDER if seg in set(df["tenure_segment"].astype(str))
+        ]
+        selected_tenures = st.multiselect("Tenure Segment", options=tenure_options, default=tenure_options)
+
+    with f3:
+        churn_options = ["Churned", "Retained"]
+        selected_churn = st.multiselect("Churn Status", options=churn_options, default=churn_options)
+
+        bal_options = [
+            seg for seg in BALANCE_SEGMENT_ORDER if seg in set(df["balance_segment"].astype(str))
+        ]
+        selected_balances = st.multiselect("Balance Segment", options=bal_options, default=bal_options)
+
+    filtered = df[
+        df["Geography"].isin(selected_geos)
+        & df["Gender"].isin(selected_genders)
+        & df["age_group"].astype(str).isin(selected_ages)
+        & df["tenure_segment"].astype(str).isin(selected_tenures)
+        & df["churn_status"].isin(selected_churn)
+        & df["balance_segment"].astype(str).isin(selected_balances)
+    ].copy()
+
+    kpis = calculate_overall_kpis(filtered)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Filtered Customers", f"{kpis['total_customers']:,}")
+    m2.metric("Filtered Churned", f"{kpis['churned_customers']:,}")
+    m3.metric("Filtered Churn Rate", f"{kpis['overall_churn_rate_pct']:.2f}%")
+    m4.metric("Filtered Retained", f"{kpis['retained_customers']:,}")
+
+    if filtered.empty:
+        st.warning("No customer records match the selected filter combination.")
+        return
+
+    display_df = pd.DataFrame(
+        {
+            "Masked Customer ID": filtered["CustomerId"].map(mask_customer_id),
+            "Year": filtered["Year"],
+            "Geography": filtered["Geography"],
+            "Gender": filtered["Gender"],
+            "Age": filtered["Age"],
+            "Age Group": filtered["age_group"].astype(str),
+            "Credit Score": filtered["CreditScore"],
+            "Credit Tier": filtered["credit_score_segment"].astype(str),
+            "Tenure (Yrs)": filtered["Tenure"],
+            "Tenure Segment": filtered["tenure_segment"].astype(str),
+            "Balance": filtered["Balance"].round(2),
+            "Balance Segment": filtered["balance_segment"].astype(str),
+            "Products": filtered["NumOfProducts"],
+            "Credit Card": filtered["credit_card_status"],
+            "Activity": filtered["activity_status"],
+            "Estimated Salary": filtered["EstimatedSalary"].round(2),
+            "Churn Status": filtered["churn_status"],
+        }
+    )
+
+    max_rows = st.slider(
+        "Maximum Rows to Display in Table",
+        min_value=25,
+        max_value=min(1000, max(25, len(display_df))),
+        value=min(100, len(display_df)),
+        step=25,
+    )
+    st.dataframe(display_df.head(max_rows), use_container_width=True, hide_index=True)
+
+    if can_perform_action(user_role, "export_data"):
+        export_df = sanitize_dataframe_for_export(display_df)
+        csv_bytes = export_df.to_csv(index=False).encode("utf-8")
+        if st.download_button(
+            label="Download Filtered Privacy-Safe View (CSV)",
+            data=csv_bytes,
+            file_name="filtered_customers_privacy_safe.csv",
+            mime="text/csv",
+        ):
+            log_audit_event(
+                user_id=user_id,
+                role=user_role,
+                action="report.export_csv",
+                resource="customer_explorer_csv",
+                outcome="success",
+                correlation_id=correlation_id,
+                details={"exported_rows": int(len(display_df))},
+            )

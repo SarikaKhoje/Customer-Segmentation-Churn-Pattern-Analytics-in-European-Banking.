@@ -1,0 +1,39 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+env/
+
+# Testing & tooling caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Processed / uploaded customer data, auth & audit logs (protect sensitive data)
+data/processed/*
+!data/processed/.gitkeep
+data/auth/*
+!data/auth/.gitkeep
+data/audit/*
+!data/audit/.gitkeep
+data/uploads/
+*.xlsx
+*.xls
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
