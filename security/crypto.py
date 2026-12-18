@@ -22,6 +22,10 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 ENCRYPTION_KEY_ENV_VAR = "CHURN_DATA_ENCRYPTION_KEY"
+DATASET_KEY_FILE_ENV_VAR = "CHURN_DATASET_KEY_FILE"
+DEFAULT_LOCAL_DATASET_KEY_FILE = (
+    Path(__file__).resolve().parent.parent / "data" / "auth" / ".dataset_master.key"
+)
 MAGIC_HEADER = b"EBCA_AES256GCM_V1"
 NONCE_SIZE = 12
 
@@ -86,6 +90,33 @@ def get_active_aes256_key(allow_ephemeral: bool = True) -> bytes:
     raise EncryptionError(
         f"'{ENCRYPTION_KEY_ENV_VAR}' is required for persistent encryption."
     )
+
+
+def get_persistent_dataset_key() -> bytes:
+    """Return a persistent 256-bit AES-GCM key for user-uploaded dataset storage at rest.
+
+    Uses ``CHURN_DATA_ENCRYPTION_KEY`` when set in the environment/secrets manager.
+    If unset in local single-node development, loads or creates an untracked 32-byte
+    server key file so persisted user datasets remain readable across restarts.
+    """
+    env_key = get_secret(ENCRYPTION_KEY_ENV_VAR)
+    if env_key:
+        return parse_aes256_key(env_key)
+
+    env_path = os.environ.get(DATASET_KEY_FILE_ENV_VAR, "").strip()
+    key_path = Path(env_path).expanduser().resolve() if env_path else DEFAULT_LOCAL_DATASET_KEY_FILE
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    if key_path.exists():
+        raw_hex = key_path.read_text(encoding="utf-8").strip()
+        return parse_aes256_key(raw_hex)
+
+    generated_hex = secrets.token_hex(32)
+    key_path.write_text(generated_hex, encoding="utf-8")
+    try:
+        os.chmod(key_path, 0o600)
+    except OSError:
+        pass
+    return bytes.fromhex(generated_hex)
 
 
 def get_exportable_session_key_b64() -> str:

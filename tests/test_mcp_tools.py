@@ -203,10 +203,10 @@ def test_mcp_dataset_lock_and_role_spoofing_protection(
     assert locked_res["status"] == "error"
     assert "restricted to the currently authorized dataset" in locked_res["error"]
 
-    monkeypatch.setenv(tools.MCP_ROLE_ENV_VAR, "Analyst")
+    monkeypatch.setenv(tools.MCP_ROLE_ENV_VAR, "User")
     spoofed = tools.get_business_insights(caller_role="Admin")
     assert spoofed["status"] == "error"
-    assert "does not match" in spoofed["error"]
+    assert "Access denied" in spoofed["error"]
 
 
 def test_mcp_output_pii_guard_and_http_transport_block(

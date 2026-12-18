@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -157,8 +158,16 @@ def _redact_secrets(text: str, *secrets: str) -> str:
     return redacted
 
 
+def compute_key_fingerprint(api_key: str | None) -> str:
+    """Return a short non-reversible SHA-256 prefix for cache keying without exposing secrets."""
+    cleaned = _clean_secret(api_key)
+    if not cleaned:
+        return "none"
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
+
+
 def is_external_ai_enabled() -> bool:
-    """Return True unless external AI integration is disabled via CHURN_EXTERNAL_AI_ENABLED."""
+    """Return True unless external AI is disabled via CHURN_EXTERNAL_AI_ENABLED env var."""
     raw = os.environ.get(EXTERNAL_AI_ENABLED_ENV_VAR, "true").strip().lower()
     return raw not in {"0", "false", "no", "off", "disabled"}
 
@@ -246,21 +255,57 @@ def _contains_forbidden_pii_keys(payload: Any) -> bool:
 
 
 def get_default_provider() -> str:
-    """Return the approved server-side provider from AI_PROVIDER, defaulting to 'gemini'."""
+    """Return server-side AI provider configured in AI_PROVIDER (default: 'gemini')."""
     configured = os.environ.get("AI_PROVIDER", "gemini").strip().lower()
     return configured if configured in PROVIDER_CONFIGS else "gemini"
 
 
-def has_server_api_key(provider: str = "gemini") -> bool:
-    """Return True if a non-empty API key is configured server-side for the provider."""
+def validate_api_key_format(api_key: str | None) -> str | None:
+    """Validate basic API key hygiene without revealing key content. Returns error or None."""
+    cleaned = _clean_secret(api_key)
+    if not cleaned:
+        return "API key cannot be empty."
+    if any(ch.isspace() for ch in cleaned):
+        return "Invalid API key format: whitespace characters are not permitted."
+    if len(cleaned) < 8 or cleaned.lower() in {
+        "your_api_key",
+        "your-api-key",
+        "changeme",
+        "placeholder",
+        "replace-me",
+        "none",
+        "null",
+    }:
+        return "Invalid API key format: value appears to be empty or a placeholder."
+    return None
+
+
+def _resolve_key_with_source(
+    provider: str,
+    api_key: str | None = None,
+) -> tuple[str, str]:
+    """Resolve (api_key, key_source) strictly from server env/secrets or test injection."""
     normalized = provider.lower().strip()
+    cfg = PROVIDER_CONFIGS[normalized]
+
+    override_key = _clean_secret(api_key)
+    if override_key:
+        return override_key, "override"
+
+    env_key = _clean_secret(get_secret(cfg["env_key"]))
+    if env_key:
+        return env_key, "server_env"
+
+    return "", "none"
+
+
+def has_server_api_key(provider: str | None = None) -> bool:
+    """Return True if a non-empty server-side key exists (encrypted store or provider env var)."""
+    normalized = (provider or get_default_provider()).lower().strip()
     if normalized not in PROVIDER_CONFIGS:
         return False
-    cfg = PROVIDER_CONFIGS[normalized]
-    return bool(
-        _clean_secret(get_secret(cfg["env_key"]))
-        or _clean_secret(get_secret("AI_API_KEY"))
-    )
+    resolved_key, _ = _resolve_key_with_source(normalized, api_key=None)
+    return bool(resolved_key)
 
 
 def validate_provider_configuration(
@@ -377,13 +422,13 @@ def _serialize_assistant_message(choice: Any) -> dict[str, Any]:
     return message_dict
 
 
-def resolve_provider_settings(
+def resolve_provider_key_context(
     provider: str | None = None,
     api_key: str | None = None,
     model: str | None = None,
     base_url: str | None = None,
-) -> tuple[str, str, str]:
-    """Resolve (api_key, model, base_url) using server defaults unless overridden."""
+) -> dict[str, Any]:
+    """Resolve server-side provider settings plus collision-free live-check cache key."""
     server_provider = get_default_provider()
     normalized = (provider or server_provider).lower().strip()
     if normalized not in PROVIDER_CONFIGS:
@@ -392,34 +437,68 @@ def resolve_provider_settings(
         )
 
     cfg = PROVIDER_CONFIGS[normalized]
-    resolved_key = (
-        _clean_secret(api_key)
-        or _clean_secret(get_secret(cfg["env_key"]))
-        or _clean_secret(get_secret("AI_API_KEY"))
-    )
+    resolved_key, key_source = _resolve_key_with_source(normalized, api_key=api_key)
 
-    same_as_server_provider = normalized == server_provider
-    env_model = os.environ.get("AI_MODEL", "").strip() if same_as_server_provider else ""
-    env_base_url = os.environ.get("AI_BASE_URL", "").strip() if same_as_server_provider else ""
+    same_as_env_provider = normalized == server_provider
+    env_model = os.environ.get("AI_MODEL", "").strip() if same_as_env_provider else ""
+    env_base_url = os.environ.get("AI_BASE_URL", "").strip() if same_as_env_provider else ""
 
     resolved_model = (model or "").strip() or env_model or cfg["default_model"]
     resolved_base_url = (base_url or "").strip() or env_base_url or cfg["base_url"]
-    return resolved_key, resolved_model, resolved_base_url
+    key_fp = compute_key_fingerprint(resolved_key)
+    cache_key = f"{normalized}::{resolved_model}::{resolved_base_url}::{key_source}::{key_fp}"
+
+    return {
+        "provider": normalized,
+        "api_key": resolved_key,
+        "key_source": key_source,
+        "key_fingerprint": key_fp,
+        "model": resolved_model,
+        "base_url": resolved_base_url,
+        "cache_key": cache_key,
+    }
+
+
+def resolve_provider_settings(
+    provider: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+) -> tuple[str, str, str]:
+    """Resolve (api_key, model, base_url) using server environment defaults."""
+    ctx = resolve_provider_key_context(
+        provider=provider,
+        api_key=api_key,
+        model=model,
+        base_url=base_url,
+    )
+    return ctx["api_key"], ctx["model"], ctx["base_url"]
 
 
 def get_server_provider_summary(provider: str | None = None) -> dict[str, Any]:
-    """Return non-secret server-side provider status for UI display."""
+    """Return strictly non-secret server-side provider status for UI display."""
     normalized = (provider or get_default_provider()).lower().strip()
     if normalized not in PROVIDER_CONFIGS:
         normalized = get_default_provider()
-    _, resolved_model, resolved_base_url = resolve_provider_settings(provider=normalized)
+    ctx = resolve_provider_key_context(provider=normalized)
+    key_source = ctx["key_source"]
+    masked_status = (
+        "Configured (Server Environment)" if key_source == "server_env" else "Not Configured"
+    )
+
     return {
         "provider": normalized,
         "provider_label": PROVIDER_CONFIGS[normalized]["label"],
-        "model": resolved_model,
-        "base_url": resolved_base_url,
-        "has_server_key": has_server_api_key(normalized),
+        "model": ctx["model"],
+        "base_url": ctx["base_url"],
+        "has_server_key": key_source == "server_env",
+        "key_source": key_source,
+        "key_fingerprint": ctx["key_fingerprint"],
+        "cache_key": ctx["cache_key"],
+        "masked_key_status": masked_status,
         "env_key_name": PROVIDER_CONFIGS[normalized]["env_key"],
+        "external_ai_enabled": is_external_ai_enabled(),
+        "decrypt_error": None,
     }
 
 
@@ -438,6 +517,8 @@ class BankingChurnAIAssistant:
         caller_role: str | None = None,
         caller_id: str | None = None,
         correlation_id: str | None = None,
+        session_id: str | None = None,
+        dataset_id: str | None = None,
         external_ai_enabled: bool | None = None,
         rate_limiter: SlidingWindowRateLimiter | None = None,
         timeout_seconds: float | None = None,
@@ -455,6 +536,8 @@ class BankingChurnAIAssistant:
         self.caller_role = caller_role
         self.caller_id = caller_id
         self.correlation_id = correlation_id
+        self.session_id = session_id
+        self.dataset_id = dataset_id
         self.external_ai_enabled = (
             is_external_ai_enabled() if external_ai_enabled is None else external_ai_enabled
         )
@@ -487,9 +570,11 @@ class BankingChurnAIAssistant:
         if not self.api_key:
             env_name = PROVIDER_CONFIGS[self.provider]["env_key"]
             raise ValueError(
-                f"No API key configured for '{self.provider}'. Set '{env_name}' on the "
-                "server (.env) or provide an optional override in Provider Settings."
+                f"No API key configured for '{self.provider}'. Set '{env_name}' in server `.env`."
             )
+        key_err = validate_api_key_format(self.api_key)
+        if key_err:
+            raise ValueError(key_err)
         kwargs: dict[str, Any] = {
             "api_key": self.api_key,
             "timeout": self.timeout_seconds,
@@ -542,6 +627,8 @@ class BankingChurnAIAssistant:
             caller_role=self.caller_role,
             caller_id=self.caller_id,
             correlation_id=self.correlation_id,
+            session_id=self.session_id,
+            dataset_id=self.dataset_id,
         )
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -593,6 +680,8 @@ class BankingChurnAIAssistant:
                 caller_role=self.caller_role,
                 caller_id=self.caller_id,
                 correlation_id=self.correlation_id,
+                session_id=self.session_id,
+                dataset_id=self.dataset_id,
             )
 
             for tc, (tool_name, parsed_args), payload in zip(
@@ -733,6 +822,8 @@ def run_preset_mcp_query(
     caller_role: str | None = None,
     caller_id: str | None = None,
     correlation_id: str | None = None,
+    session_id: str | None = None,
+    dataset_id: str | None = None,
 ) -> AssistantResponse:
     """Run a preset analytical question directly against the MCP server without an LLM API key."""
     try:
@@ -747,6 +838,8 @@ def run_preset_mcp_query(
             caller_role=caller_role,
             caller_id=caller_id,
             correlation_id=correlation_id,
+            session_id=session_id,
+            dataset_id=dataset_id,
         )
         recorded_calls = [
             ToolCallRecord(tool_name=name, arguments={}, result=payload)
@@ -777,19 +870,29 @@ def check_ai_provider_connection(
     external_ai_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Verify AI provider configuration and live endpoint connectivity without spending tokens."""
-    normalized = (provider or get_default_provider()).lower().strip()
-    resolved_key, resolved_model, resolved_base_url = resolve_provider_settings(
-        provider=normalized,
+    ctx = resolve_provider_key_context(
+        provider=provider,
         api_key=api_key,
         model=model,
         base_url=base_url,
     )
+    normalized = ctx["provider"]
+    resolved_key = ctx["api_key"]
+    resolved_model = ctx["model"]
+    resolved_base_url = ctx["base_url"]
+    key_source = ctx["key_source"]
+    key_fp = ctx["key_fingerprint"]
+    cache_key = ctx["cache_key"]
+
     enabled = is_external_ai_enabled() if external_ai_enabled is None else external_ai_enabled
     if not enabled:
         return {
             "connected": False,
             "provider": normalized,
             "model": resolved_model,
+            "key_source": key_source,
+            "key_fingerprint": key_fp,
+            "cache_key": cache_key,
             "status_label": "Disabled",
             "error": "External AI is disabled by administrator policy.",
         }
@@ -803,6 +906,9 @@ def check_ai_provider_connection(
             "connected": False,
             "provider": normalized,
             "model": resolved_model,
+            "key_source": key_source,
+            "key_fingerprint": key_fp,
+            "cache_key": cache_key,
             "status_label": "Config Error",
             "error": " ".join(config_errors),
         }
@@ -812,9 +918,26 @@ def check_ai_provider_connection(
             "connected": False,
             "provider": normalized,
             "model": resolved_model,
-            "status_label": "Missing API Key",
-            "error": "No API key configured on server or session override.",
+            "key_source": key_source,
+            "key_fingerprint": key_fp,
+            "cache_key": cache_key,
+            "status_label": "Not Configured",
+            "error": "No server or session API key is configured.",
         }
+
+    if resolved_key:
+        key_err = validate_api_key_format(resolved_key)
+        if key_err:
+            return {
+                "connected": False,
+                "provider": normalized,
+                "model": resolved_model,
+                "key_source": key_source,
+                "key_fingerprint": key_fp,
+                "cache_key": cache_key,
+                "status_label": "Connection Failed",
+                "error": key_err,
+            }
 
     try:
         active_client = client
@@ -828,7 +951,10 @@ def check_ai_provider_connection(
             "connected": True,
             "provider": normalized,
             "model": resolved_model,
-            "status_label": "Connected",
+            "key_source": key_source,
+            "key_fingerprint": key_fp,
+            "cache_key": cache_key,
+            "status_label": "Connected (Verified)",
             "error": None,
         }
     except Exception as exc:
@@ -836,6 +962,55 @@ def check_ai_provider_connection(
             "connected": False,
             "provider": normalized,
             "model": resolved_model,
-            "status_label": "Connection Error",
+            "key_source": key_source,
+            "key_fingerprint": key_fp,
+            "cache_key": cache_key,
+            "status_label": "Connection Failed",
             "error": _redact_secrets(_extract_leaf_error(exc), resolved_key),
         }
+
+
+def resolve_provider_status_display(
+    *,
+    external_ai_enabled: bool,
+    config_errors: list[str],
+    provider_summary: dict[str, Any],
+    effective_model: str,
+    live_check_entry: dict[str, Any] | None = None,
+    expected_cache_key: str | None = None,
+) -> tuple[str, str, str | None]:
+    """Return consistent (status_label, delta_detail, error_text) across dashboard pages."""
+    provider = provider_summary["provider"]
+    if not external_ai_enabled:
+        return "Disabled", "Direct MCP Quick-Queries active", None
+    if provider_summary.get("decrypt_error"):
+        return "Connection Failed", f"{provider} | Config decrypt error", provider_summary["decrypt_error"]
+    if config_errors:
+        return "Config Error", f"Model: {effective_model}", None
+
+    has_key = bool(provider_summary.get("has_server_key"))
+    if not has_key:
+        return "Not Configured", f"{provider} | {effective_model}", None
+
+    resolved_key, _ = _resolve_key_with_source(provider, api_key=None)
+    key_format_err = validate_api_key_format(resolved_key)
+    if key_format_err:
+        return "Connection Failed", f"{provider} | Invalid key format", key_format_err
+
+    target_cache_key = expected_cache_key or provider_summary.get("cache_key")
+    live_res = (
+        live_check_entry.get("result")
+        if isinstance(live_check_entry, dict)
+        and live_check_entry.get("key") == target_cache_key
+        else None
+    )
+    if isinstance(live_res, dict):
+        if live_res.get("connected"):
+            return "Connected (Verified)", f"{provider} | {effective_model}", None
+        return (
+            "Connection Failed",
+            f"{provider} | {effective_model}",
+            live_res.get("error") or live_res.get("status_label", "Endpoint check failed"),
+        )
+
+    return "Ready (Unverified)", f"{provider} | {effective_model}", None

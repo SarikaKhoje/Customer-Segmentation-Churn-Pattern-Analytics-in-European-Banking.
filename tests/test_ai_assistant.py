@@ -425,7 +425,7 @@ def test_check_ai_provider_connection_states(monkeypatch) -> None:
     monkeypatch.delenv("AI_API_KEY", raising=False)
     missing = check_ai_provider_connection(provider="gemini")
     assert missing["connected"] is False
-    assert missing["status_label"] == "Missing API Key"
+    assert missing["status_label"] == "Not Configured"
 
     bad_cfg = check_ai_provider_connection(provider="gemini", model="bad model!")
     assert bad_cfg["connected"] is False
@@ -438,7 +438,7 @@ def test_check_ai_provider_connection_states(monkeypatch) -> None:
         client=ok_client,
     )
     assert ok_res["connected"] is True
-    assert ok_res["status_label"] == "Connected"
+    assert ok_res["status_label"] == "Connected (Verified)"
 
     secret = "AIzaSecretForConnectionCheck99"
 
@@ -452,6 +452,6 @@ def test_check_ai_provider_connection_states(monkeypatch) -> None:
         client=fail_client,
     )
     assert fail_res["connected"] is False
-    assert fail_res["status_label"] == "Connection Error"
+    assert fail_res["status_label"] == "Connection Failed"
     assert secret not in fail_res["error"]
     assert "[REDACTED]" in fail_res["error"]

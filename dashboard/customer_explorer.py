@@ -7,7 +7,7 @@ import streamlit as st
 
 from dashboard.theme import mask_customer_id
 from security.audit import log_audit_event
-from security.authz import ROLE_MANAGER, can_perform_action
+from security.authz import ROLE_USER, authorize_action, authorize_page, can_perform_action
 from security.upload_guard import sanitize_dataframe_for_export
 from src.kpi_calculator import calculate_overall_kpis
 from src.preprocessing import AGE_SEGMENT_ORDER, BALANCE_SEGMENT_ORDER, TENURE_SEGMENT_ORDER
@@ -16,10 +16,12 @@ from src.preprocessing import AGE_SEGMENT_ORDER, BALANCE_SEGMENT_ORDER, TENURE_S
 def render_customer_explorer_page(
     df: pd.DataFrame,
     user_id: str = "system",
-    user_role: str = ROLE_MANAGER,
+    user_role: str = ROLE_USER,
     correlation_id: str | None = None,
 ) -> None:
     """Render interactive multi-filter customer table with masked identifiers."""
+    authorize_page(user_role, "Customer Explorer")
+    authorize_action(user_role, "view_customer_explorer")
     st.header("Customer Explorer")
     st.caption(
         "Filter customer cohorts across geography, demographics, tenure, balance, and churn status. "

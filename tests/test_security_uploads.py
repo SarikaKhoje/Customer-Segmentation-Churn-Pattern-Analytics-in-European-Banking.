@@ -4,19 +4,18 @@ from __future__ import annotations
 
 import io
 import zipfile
-from pathlib import Path
 
 import pandas as pd
 import pytest
 
-from app import STAGED_UPLOAD_DIR, _cleanup_staged_uploads, _stage_validated_upload
+from security.auth import create_user_account
+from security.dataset_store import load_active_dataset_for_user, save_and_activate_dataset
 from security.upload_guard import (
     UploadSecurityError,
     sanitize_csv_cell,
     sanitize_dataframe_for_export,
     sanitize_upload_filename,
     validate_upload_bytes,
-    verify_upload_ownership,
 )
 from src.data_loader import DataLoadError, load_dataset
 
@@ -94,29 +93,45 @@ def test_formula_injection_sanitization() -> None:
     assert safe.loc[0, "Balance"] == 1000.0
 
 
-def test_per_user_staged_upload_isolation_and_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("app.STAGED_UPLOAD_DIR", tmp_path)
-    csv_a = b"Year,CustomerId\n2025,1001\n"
-    csv_b = b"Year,CustomerId\n2025,2002\n"
+def test_per_user_dataset_directory_isolation() -> None:
+    user_a = create_user_account(
+        full_name="Team A",
+        email="team_a@bank.eu",
+        password="StrongUser!2026",
+        confirm_password="StrongUser!2026",
+    )
+    user_b = create_user_account(
+        full_name="Team B",
+        email="team_b@bank.eu",
+        password="StrongUser!2026",
+        confirm_password="StrongUser!2026",
+    )
 
-    path_a = _stage_validated_upload(csv_a, "team_a.csv", "aaaa1111bbbb2222", session_id="sess_user_a")
-    path_b = _stage_validated_upload(csv_b, "team_b.csv", "cccc3333dddd4444", session_id="sess_user_b")
+    valid_row = (
+        "Year,CustomerId,Surname,CreditScore,Geography,Gender,Age,Tenure,Balance,"
+        "NumOfProducts,HasCrCard,IsActiveMember,EstimatedSalary,Exited\n"
+    )
+    csv_a = (valid_row + "2025,1001,Dupont,650,France,Female,35,4,85000,2,1,1,72000,0\n").encode("utf-8")
+    csv_b = (valid_row + "2025,2002,Schmidt,540,Germany,Male,52,1,125000,1,1,0,95000,1\n").encode("utf-8")
 
-    assert path_a.exists()
-    assert path_b.exists()
-    assert verify_upload_ownership(path_a, "sess_user_a") is True
-    assert verify_upload_ownership(path_a, "sess_user_b") is False
+    _, rec_a, val_a = save_and_activate_dataset(
+        user_id=user_a["user_id"],
+        file_bytes=csv_a,
+        original_filename="team_a.csv",
+    )
+    _, rec_b, val_b = save_and_activate_dataset(
+        user_id=user_b["user_id"],
+        file_bytes=csv_b,
+        original_filename="team_b.csv",
+    )
+    assert val_a.is_valid and val_b.is_valid
+    assert rec_a is not None and rec_b is not None
 
-    # Cleaning up User A's uploads must not remove User B's staged upload.
-    _cleanup_staged_uploads(keep_path=None, session_id="sess_user_a")
-    assert not path_a.exists()
-    assert path_b.exists()
-
-    _cleanup_staged_uploads(keep_path=None, session_id="sess_user_b")
-    assert not path_b.exists()
-    assert STAGED_UPLOAD_DIR is not None
+    loaded_a = load_active_dataset_for_user(user_a["user_id"])
+    loaded_b = load_active_dataset_for_user(user_b["user_id"])
+    assert loaded_a is not None and loaded_b is not None
+    assert int(loaded_a[0].iloc[0]["CustomerId"]) == 1001
+    assert int(loaded_b[0].iloc[0]["CustomerId"]) == 2002
 
 
 def test_malformed_csv_rejected() -> None:

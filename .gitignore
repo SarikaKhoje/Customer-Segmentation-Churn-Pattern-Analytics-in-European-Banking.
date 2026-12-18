@@ -20,8 +20,12 @@ htmlcov/
 .env
 .env.*
 !.env.example
+.streamlit/secrets.toml
 
-# Processed / uploaded customer data, auth & audit logs (protect sensitive data)
+# Database, uploaded datasets, encryption keys & audit logs
+data/app.db
+data/app.db-*
+data/user_datasets/
 data/processed/*
 !data/processed/.gitkeep
 data/auth/*
@@ -29,6 +33,8 @@ data/auth/*
 data/audit/*
 !data/audit/.gitkeep
 data/uploads/
+*.enc
+*.key
 *.xlsx
 *.xls
 

@@ -8,10 +8,24 @@ import os
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
+import time
 from typing import Any
 
 import pandas as pd
 
+from security.audit import log_audit_event, new_correlation_id
+from security.authz import (
+    ROLE_USER,
+    AuthorizationError,
+    authorize_mcp_tool,
+    authorize_resource_ownership,
+)
+from security.crypto import EncryptionError, read_encrypted_file
+from security.database import db_connection
+from security.dataset_store import (
+    load_active_dataset_for_user,
+    load_dataset_by_id_for_user,
+)
 from src.churn_analysis import (
     analyze_demographics as core_analyze_demographics,
     analyze_engagement as core_analyze_engagement,
@@ -30,15 +44,14 @@ from src.segmentation import (
     get_top_risk_segments,
 )
 from src.validation import ValidationResult, validate_dataset
-from security.audit import log_audit_event, new_correlation_id
-from security.authz import AuthorizationError, authorize_mcp_tool
-from security.crypto import EncryptionError, read_encrypted_file
 
 DATASET_ENV_VAR = "CHURN_DATASET_PATH"
+DATASET_ID_ENV_VAR = "CHURN_DATASET_ID"
 RESTRICT_DIR_ENV_VAR = "CHURN_RESTRICT_DATA_DIR"
 LOCK_DATASET_ENV_VAR = "CHURN_LOCK_DATASET"
 MCP_ROLE_ENV_VAR = "CHURN_MCP_ROLE"
 MCP_USER_ENV_VAR = "CHURN_MCP_USER"
+MCP_SESSION_ID_ENV_VAR = "CHURN_MCP_SESSION_ID"
 CORRELATION_ID_ENV_VAR = "CHURN_CORRELATION_ID"
 MCP_ENFORCE_AUTH_ENV_VAR = "CHURN_MCP_ENFORCE_AUTH"
 ALLOWED_DATA_DIR = (PROJECT_ROOT / "data").resolve()
@@ -120,13 +133,91 @@ def _load_cached_dataset(
     return processed_df, metadata, validation
 
 
+def _resolve_verified_session_user() -> str | None:
+    """Resolve authenticated user_id from server DB session if MCP is running user-scoped."""
+    env_session_id = os.environ.get(MCP_SESSION_ID_ENV_VAR, "").strip()
+    env_user_id = os.environ.get(MCP_USER_ENV_VAR, "").strip()
+    enforce_auth = os.environ.get(MCP_ENFORCE_AUTH_ENV_VAR, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+    if env_session_id:
+        now_ts = time.time()
+        with db_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT s.user_id, s.expires_at, s.revoked_at, u.is_active
+                FROM sessions s
+                JOIN users u ON u.user_id = s.user_id
+                WHERE s.session_id = ?
+                """,
+                (env_session_id,),
+            ).fetchone()
+        if (
+            row is None
+            or row["revoked_at"] is not None
+            or int(row["is_active"]) != 1
+            or float(row["expires_at"]) <= now_ts
+        ):
+            raise AuthorizationError("Access denied: invalid or expired server session.")
+        resolved_uid = str(row["user_id"])
+        if env_user_id and env_user_id != resolved_uid:
+            raise AuthorizationError("Access denied: user_id mismatch for active session.")
+        return resolved_uid
+
+    if enforce_auth:
+        if not env_user_id:
+            raise AuthorizationError("Access denied: authenticated user context is required for MCP.")
+        return env_user_id
+
+    return env_user_id or None
+
+
 def load_validated_dataset(
     dataset_path: str | None = None,
+    *,
+    owner_user_id: str | None = None,
+    dataset_id: str | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any], ValidationResult]:
-    """Load, validate, and preprocess a customer dataset through controlled validation."""
+    """Load, verify ownership, validate, and preprocess either user active dataset or controlled path."""
+    if owner_user_id is not None:
+        if dataset_path is not None:
+            raise AuthorizationError(
+                "Access denied: arbitrary dataset_path is not permitted in user-scoped MCP requests."
+            )
+        requested_ds_id = (dataset_id or os.environ.get(DATASET_ID_ENV_VAR, "")).strip() or None
+        if requested_ds_id is not None:
+            processed_df, record, validation = load_dataset_by_id_for_user(
+                user_id=owner_user_id,
+                dataset_id=requested_ds_id,
+            )
+            authorize_resource_ownership(owner_user_id, record.user_id, resource_label="dataset")
+            if not record.is_active:
+                raise AuthorizationError(
+                    "Access denied: MCP queries may run only against your active dataset."
+                )
+        else:
+            loaded = load_active_dataset_for_user(owner_user_id)
+            if loaded is None:
+                raise DataLoadError(
+                    "No active validated dataset found for your account. "
+                    "Upload or restore a dataset first."
+                )
+            processed_df, record, validation = loaded
+
+        metadata = {
+            "source_name": record.original_filename,
+            "file_format": record.file_format,
+            "row_count": record.row_count,
+            "column_count": record.column_count,
+            "dataset_id": record.dataset_id,
+        }
+        return processed_df, metadata, validation
+
     resolved = resolve_dataset_path(dataset_path)
     if not resolved.exists() or not resolved.is_file():
-        # Delegate directly so DataLoadError message matches loader conventions.
         load_dataset(resolved)
     mtime_ns = resolved.stat().st_mtime_ns
     return _load_cached_dataset(str(resolved), mtime_ns)
@@ -146,9 +237,12 @@ def _assert_no_raw_pii_in_output(payload: Any) -> None:
             _assert_no_raw_pii_in_output(item)
 
 
-def _authorize_mcp_caller(tool_name: str, caller_role: str | None = None) -> None:
-    """Enforce centralized RBAC when caller_role/CHURN_MCP_ROLE is present or auth is enforced."""
+def _authorize_mcp_caller(tool_name: str, caller_role: str | None = None) -> str | None:
+    """Enforce server-verified user identity and tool authorization."""
+    verified_uid = _resolve_verified_session_user()
     env_role = os.environ.get(MCP_ROLE_ENV_VAR, "").strip() or None
+    if caller_role is not None and caller_role != ROLE_USER:
+        raise AuthorizationError("Access denied: unrecognized role.")
     if env_role is not None and caller_role is not None and env_role != caller_role:
         raise AuthorizationError(
             "Access denied: caller_role does not match authenticated session role."
@@ -159,8 +253,9 @@ def _authorize_mcp_caller(tool_name: str, caller_role: str | None = None) -> Non
         "true",
         "yes",
     }
-    if effective_role is not None or enforce_auth:
-        authorize_mcp_tool(effective_role, tool_name)
+    if effective_role is not None or enforce_auth or verified_uid is not None:
+        authorize_mcp_tool(effective_role or ROLE_USER, tool_name)
+    return verified_uid
 
 
 def _run_tool(
@@ -169,13 +264,18 @@ def _run_tool(
     handler: Callable[[pd.DataFrame, dict[str, Any], ValidationResult], dict[str, Any]],
     caller_role: str | None = None,
 ) -> dict[str, Any]:
-    """Execute an analytics handler with standardized RBAC, audit logging, and error reporting."""
-    effective_role = caller_role or os.environ.get(MCP_ROLE_ENV_VAR, "").strip() or "system"
-    effective_user = os.environ.get(MCP_USER_ENV_VAR, "").strip() or "mcp_client"
+    """Execute an analytics handler with standardized RBAC, ownership checks, and audit logging."""
+    effective_role = caller_role or os.environ.get(MCP_ROLE_ENV_VAR, "").strip() or ROLE_USER
     corr_id = os.environ.get(CORRELATION_ID_ENV_VAR, "").strip() or new_correlation_id()
+    effective_user = os.environ.get(MCP_USER_ENV_VAR, "").strip() or "mcp_client"
     try:
-        _authorize_mcp_caller(tool_name, caller_role=caller_role)
-        processed_df, metadata, validation = load_validated_dataset(dataset_path)
+        verified_uid = _authorize_mcp_caller(tool_name, caller_role=caller_role)
+        if verified_uid is not None:
+            effective_user = verified_uid
+        processed_df, metadata, validation = load_validated_dataset(
+            dataset_path,
+            owner_user_id=verified_uid,
+        )
         payload = handler(processed_df, metadata, validation)
         _assert_no_raw_pii_in_output(payload)
         log_audit_event(

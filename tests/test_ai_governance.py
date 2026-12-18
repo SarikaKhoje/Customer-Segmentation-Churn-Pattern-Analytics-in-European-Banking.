@@ -1,8 +1,7 @@
-"""Phase 4 security tests for approved AI provider allowlists, rate limits, retries, and AI toggle."""
+"""Security tests for approved AI provider allowlists, rate limits, retries, and AI toggle."""
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -16,11 +15,13 @@ from ai_assistant.agent import (
     _contains_forbidden_pii_keys,
     _sanitize_prompt_for_external_ai,
     check_ai_provider_connection,
+    resolve_provider_settings,
     run_preset_mcp_query,
     validate_provider_configuration,
 )
-from security.auth import DEFAULT_SESSION_MANAGER, create_user
-from security.authz import ROLE_ADMIN, ROLE_MANAGER
+from security.auth import DEFAULT_SESSION_MANAGER, create_user_account
+from security.authz import ROLE_USER
+from security.dataset_store import import_sample_dataset_for_user
 
 
 def test_model_and_endpoint_allowlist_enforcement(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -44,7 +45,6 @@ def test_model_and_endpoint_allowlist_enforcement(monkeypatch: pytest.MonkeyPatc
     )
     assert any("allowlist" in err.lower() for err in unapproved_host)
 
-    # Compatible provider requires explicit admin allowlisting for both model and host.
     assert validate_provider_configuration(
         "compatible",
         "custom-model",
@@ -57,6 +57,18 @@ def test_model_and_endpoint_allowlist_enforcement(monkeypatch: pytest.MonkeyPatc
         "custom-model",
         "https://internal-llm.bank.local/v1",
     ) == []
+
+
+def test_no_unintended_ai_api_key_fallback_on_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_API_KEY", "compat-only-secret-key-99")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    key, _, _ = resolve_provider_settings("gemini")
+    assert key == ""
+
+    monkeypatch.setenv("GEMINI_API_KEY", "bad")
+    bad_conn = check_ai_provider_connection(provider="gemini")
+    assert bad_conn["connected"] is False
+    assert bad_conn["status_label"] == "Connection Failed"
 
 
 def test_rate_limiter_and_transient_retry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -88,17 +100,17 @@ def test_rate_limiter_and_transient_retry(monkeypatch: pytest.MonkeyPatch) -> No
         client=client,
         rate_limiter=limiter,
         max_retries=2,
-        caller_id="mgr1",
+        caller_role=ROLE_USER,
+        caller_id="user_rate_1",
     )
 
     resp1 = assistant.ask("What is the overall churn rate?")
     assert resp1.error is None
-    assert attempts["count"] == 2  # 1st attempt failed transiently, 2nd succeeded
+    assert attempts["count"] == 2
 
     resp2 = assistant.ask("Which country has the highest churn?")
     assert resp2.error is None
 
-    # 3rd call within 60s exceeds max_requests=2
     resp3 = assistant.ask("What is the retention rate?")
     assert resp3.error is not None
     assert "rate limit exceeded" in resp3.error.lower()
@@ -115,40 +127,51 @@ def test_outbound_pii_guards() -> None:
 
 
 def test_disable_external_ai_keeps_direct_mcp_operational(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("CHURN_EXTERNAL_AI_ENABLED", "false")
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaDisabledModeTestKey1234")
+
+    user = create_user_account(
+        full_name="MCP Fallback User",
+        email="fallback@bank.eu",
+        password="StrongUser!2026",
+        confirm_password="StrongUser!2026",
+    )
+    _, rec, _ = import_sample_dataset_for_user(user_id=user["user_id"])
+    assert rec is not None
 
     conn = check_ai_provider_connection(provider="gemini")
     assert conn["connected"] is False
     assert conn["status_label"] == "Disabled"
 
-    assistant = BankingChurnAIAssistant(provider="gemini")
+    assistant = BankingChurnAIAssistant(
+        provider="gemini",
+        caller_role=ROLE_USER,
+        caller_id=user["user_id"],
+        dataset_id=rec.dataset_id,
+    )
     blocked = assistant.ask("What is the overall churn rate?")
     assert blocked.error is not None
     assert "disabled" in blocked.error.lower()
 
-    # Direct MCP Quick-Queries must continue working even when external AI is disabled.
-    direct = run_preset_mcp_query("Which country has the highest churn?", caller_role=ROLE_MANAGER)
+    direct = run_preset_mcp_query(
+        "Which country has the highest churn?",
+        caller_role=ROLE_USER,
+        caller_id=user["user_id"],
+        dataset_id=rec.dataset_id,
+    )
     assert direct.error is None
     assert "Germany" in direct.answer
     assert "32.44%" in direct.answer
 
-    users_file = tmp_path / "users.json"
-    monkeypatch.setenv("CHURN_USERS_FILE", str(users_file))
-    create_user("admin", "AdminPass!2026", ROLE_ADMIN, users_file=users_file)
-    DEFAULT_SESSION_MANAGER._sessions.clear()
-
+    sess = DEFAULT_SESSION_MANAGER.authenticate("fallback@bank.eu", "StrongUser!2026")
+    assert sess is not None
     at = AppTest.from_file("app.py", default_timeout=25).run()
-    at.text_input(key="login_username").set_value("admin")
-    at.text_input(key="login_password").set_value("AdminPass!2026")
+    at.text_input(key="login_email").set_value("fallback@bank.eu")
+    at.text_input(key="login_password").set_value("StrongUser!2026")
     at.button[0].click().run()
-    at.sidebar.radio[1].set_value("AI Churn Analyst (MCP)").run()
-
-    metric_labels = {m.label: m.value for m in at.metric}
-    assert metric_labels["Gemini / AI Provider Status"] == "Disabled"
+    at.sidebar.radio[0].set_value("AI Churn Analyst").run()
 
     next(b for b in at.button if b.key == "run_preset_mcp_btn").click().run()
     assert "Germany" in "\n".join(el.value for el in at.markdown)
-    DEFAULT_SESSION_MANAGER._sessions.clear()

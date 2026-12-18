@@ -16,14 +16,61 @@ from mcp.client.stdio import stdio_client
 from mcp_server.tools import (
     CORRELATION_ID_ENV_VAR,
     DATASET_ENV_VAR,
+    DATASET_ID_ENV_VAR,
     LOCK_DATASET_ENV_VAR,
     MCP_ENFORCE_AUTH_ENV_VAR,
     MCP_ROLE_ENV_VAR,
+    MCP_SESSION_ID_ENV_VAR,
     MCP_USER_ENV_VAR,
+    RESTRICT_DIR_ENV_VAR,
 )
-from security.crypto import ENCRYPTION_KEY_ENV_VAR, get_exportable_session_key_b64
+from security.crypto import (
+    DATASET_KEY_FILE_ENV_VAR,
+    ENCRYPTION_KEY_ENV_VAR,
+    get_exportable_session_key_b64,
+    get_secret,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# Explicit allowlist passed to stdio MCP subprocesses; excludes LLM API keys & auth secrets.
+_MCP_ALLOWED_ENV_VARS: tuple[str, ...] = (
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "LANG",
+    "LC_ALL",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    DATASET_ENV_VAR,
+    DATASET_ID_ENV_VAR,
+    RESTRICT_DIR_ENV_VAR,
+    LOCK_DATASET_ENV_VAR,
+    MCP_ROLE_ENV_VAR,
+    MCP_USER_ENV_VAR,
+    MCP_SESSION_ID_ENV_VAR,
+    CORRELATION_ID_ENV_VAR,
+    MCP_ENFORCE_AUTH_ENV_VAR,
+    "CHURN_DB_PATH",
+    "CHURN_USER_DATASETS_DIR",
+    DATASET_KEY_FILE_ENV_VAR,
+    "CHURN_AUDIT_RETENTION_DAYS",
+    "CHURN_MAX_UPLOAD_BYTES",
+)
 
 
 def _build_server_params(
@@ -31,22 +78,41 @@ def _build_server_params(
     caller_role: str | None = None,
     caller_id: str | None = None,
     correlation_id: str | None = None,
+    session_id: str | None = None,
+    dataset_id: str | None = None,
 ) -> StdioServerParameters:
-    """Construct stdio launch parameters for the independent mcp_server.server process."""
-    env = os.environ.copy()
-    if dataset_path is not None:
+    """Construct stdio launch parameters with a minimal allowlisted environment."""
+    env = {
+        key: os.environ[key]
+        for key in _MCP_ALLOWED_ENV_VARS
+        if key in os.environ
+    }
+    needs_dataset_key = False
+    if dataset_path is not None and session_id is None and caller_id is None:
         resolved_ds = Path(dataset_path).resolve()
         env[DATASET_ENV_VAR] = str(resolved_ds)
         if resolved_ds.suffix.lower() == ".enc":
             env[ENCRYPTION_KEY_ENV_VAR] = get_exportable_session_key_b64()
+    if session_id is not None:
+        env[MCP_SESSION_ID_ENV_VAR] = session_id
+        env[MCP_ENFORCE_AUTH_ENV_VAR] = "true"
+        needs_dataset_key = True
+    if dataset_id is not None:
+        env[DATASET_ID_ENV_VAR] = dataset_id
+        needs_dataset_key = True
     if caller_role is not None:
         env[MCP_ROLE_ENV_VAR] = caller_role
         env[MCP_ENFORCE_AUTH_ENV_VAR] = "true"
         env[LOCK_DATASET_ENV_VAR] = "true"
     if caller_id is not None:
         env[MCP_USER_ENV_VAR] = caller_id
+        needs_dataset_key = True
     if correlation_id is not None:
         env[CORRELATION_ID_ENV_VAR] = correlation_id
+    if needs_dataset_key:
+        enc_key = get_secret(ENCRYPTION_KEY_ENV_VAR)
+        if enc_key:
+            env[ENCRYPTION_KEY_ENV_VAR] = enc_key
     return StdioServerParameters(
         command=sys.executable,
         args=["-m", "mcp_server.server", "--transport", "stdio"],
@@ -61,6 +127,8 @@ async def open_mcp_session(
     caller_role: str | None = None,
     caller_id: str | None = None,
     correlation_id: str | None = None,
+    session_id: str | None = None,
+    dataset_id: str | None = None,
 ) -> AsyncIterator[ClientSession]:
     """Open an initialized MCP ClientSession connected to mcp_server.server over stdio."""
     server_params = _build_server_params(
@@ -68,6 +136,8 @@ async def open_mcp_session(
         caller_role=caller_role,
         caller_id=caller_id,
         correlation_id=correlation_id,
+        session_id=session_id,
+        dataset_id=dataset_id,
     )
     async with stdio_client(server_params) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
@@ -165,6 +235,8 @@ async def _list_tools_async(
     caller_role: str | None = None,
     caller_id: str | None = None,
     correlation_id: str | None = None,
+    session_id: str | None = None,
+    dataset_id: str | None = None,
 ) -> list[dict[str, Any]]:
     from security.authz import can_invoke_mcp_tool
 
@@ -173,6 +245,8 @@ async def _list_tools_async(
         caller_role=caller_role,
         caller_id=caller_id,
         correlation_id=correlation_id,
+        session_id=session_id,
+        dataset_id=dataset_id,
     ) as session:
         result = await session.list_tools()
         tools_list = list(result.tools)
@@ -187,12 +261,16 @@ async def _call_tool_batch_async(
     caller_role: str | None = None,
     caller_id: str | None = None,
     correlation_id: str | None = None,
+    session_id: str | None = None,
+    dataset_id: str | None = None,
 ) -> list[dict[str, Any]]:
     async with open_mcp_session(
         dataset_path=dataset_path,
         caller_role=caller_role,
         caller_id=caller_id,
         correlation_id=correlation_id,
+        session_id=session_id,
+        dataset_id=dataset_id,
     ) as session:
         outputs: list[dict[str, Any]] = []
         for tool_name, arguments in calls:
@@ -206,6 +284,8 @@ def list_mcp_tools(
     caller_role: str | None = None,
     caller_id: str | None = None,
     correlation_id: str | None = None,
+    session_id: str | None = None,
+    dataset_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Synchronously fetch available MCP tools as Gemini/OpenAI function schemas."""
     return asyncio.run(
@@ -214,6 +294,8 @@ def list_mcp_tools(
             caller_role=caller_role,
             caller_id=caller_id,
             correlation_id=correlation_id,
+            session_id=session_id,
+            dataset_id=dataset_id,
         )
     )
 
@@ -224,6 +306,8 @@ def call_mcp_tools_batch(
     caller_role: str | None = None,
     caller_id: str | None = None,
     correlation_id: str | None = None,
+    session_id: str | None = None,
+    dataset_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Synchronously invoke one or more MCP tools in a single stdio session."""
     return asyncio.run(
@@ -233,6 +317,8 @@ def call_mcp_tools_batch(
             caller_role=caller_role,
             caller_id=caller_id,
             correlation_id=correlation_id,
+            session_id=session_id,
+            dataset_id=dataset_id,
         )
     )
 
@@ -242,12 +328,18 @@ def call_mcp_tool(
     arguments: dict[str, Any] | None = None,
     dataset_path: str | Path | None = None,
     caller_role: str | None = None,
+    caller_id: str | None = None,
+    session_id: str | None = None,
+    dataset_id: str | None = None,
 ) -> dict[str, Any]:
     """Synchronously invoke a single MCP tool over stdio and return its parsed payload."""
     return call_mcp_tools_batch(
         [(tool_name, arguments or {})],
         dataset_path=dataset_path,
         caller_role=caller_role,
+        caller_id=caller_id,
+        session_id=session_id,
+        dataset_id=dataset_id,
     )[0]
 
 
@@ -256,12 +348,16 @@ async def _check_mcp_connection_async(
     caller_role: str | None = None,
     caller_id: str | None = None,
     correlation_id: str | None = None,
+    session_id: str | None = None,
+    dataset_id: str | None = None,
 ) -> dict[str, Any]:
     async with open_mcp_session(
         dataset_path=dataset_path,
         caller_role=caller_role,
         caller_id=caller_id,
         correlation_id=correlation_id,
+        session_id=session_id,
+        dataset_id=dataset_id,
     ) as session:
         listed = await session.list_tools()
         summary_res = await session.call_tool("get_dataset_summary", arguments={})
@@ -291,6 +387,8 @@ def check_mcp_connection(
     caller_role: str | None = None,
     caller_id: str | None = None,
     correlation_id: str | None = None,
+    session_id: str | None = None,
+    dataset_id: str | None = None,
 ) -> dict[str, Any]:
     """Probe the live MCP stdio server and return connection and dataset readiness status."""
     try:
@@ -300,6 +398,8 @@ def check_mcp_connection(
                 caller_role=caller_role,
                 caller_id=caller_id,
                 correlation_id=correlation_id,
+                session_id=session_id,
+                dataset_id=dataset_id,
             )
         )
     except Exception as exc:

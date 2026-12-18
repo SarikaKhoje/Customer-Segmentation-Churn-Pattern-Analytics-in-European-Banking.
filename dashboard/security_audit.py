@@ -1,191 +1,150 @@
-"""Admin-only Security & Audit Monitoring dashboard page."""
+"""User-scoped Security, Dataset History & Audit Monitoring page."""
 
 from __future__ import annotations
 
 from collections import Counter
-from pathlib import Path
-from typing import Any
 
 import pandas as pd
 import streamlit as st
 
 from ai_assistant.agent import (
-    check_ai_provider_connection,
     get_default_provider,
     get_server_provider_summary,
     is_external_ai_enabled,
-    validate_provider_configuration,
 )
 from ai_assistant.mcp_bridge import check_mcp_connection
-from security.audit import (
-    get_retention_days,
-    prune_expired_logs,
-    read_audit_events,
-    verify_audit_log_integrity,
-)
-from security.auth import DEFAULT_SESSION_MANAGER, is_auth_configured
-from security.authz import (
-    ROLE_ADMIN,
-    authorize_action,
-    authorize_page,
-)
+from security.audit import get_retention_days, read_audit_events
+from security.auth import DEFAULT_SESSION_MANAGER
+from security.authz import ROLE_USER, authorize_action, authorize_page
+from security.dataset_store import DatasetRecord, list_user_datasets
 from security.upload_guard import get_max_upload_bytes
 
 
 def render_security_audit_page(
-    _df: pd.DataFrame,
-    user_role: str = ROLE_ADMIN,
-    active_dataset_path: str | Path | None = None,
-    dataset_metadata: dict[str, Any] | None = None,
-    validation_passed: bool = True,
-    user_id: str = "system",
+    _df: pd.DataFrame | None = None,
+    *,
+    user_id: str,
+    session_id: str,
+    active_record: DatasetRecord | None = None,
     correlation_id: str | None = None,
 ) -> None:
-    """Render Admin-only live security indicators, active sessions, and audit logs."""
-    authorize_page(user_role, "Security & Audit")
-    authorize_action(user_role, "view_security_audit")
+    """Render strictly user-scoped session status, dataset history, and own audit events."""
+    authorize_page(ROLE_USER, "Security & Audit")
+    authorize_action(ROLE_USER, "view_own_security_audit")
 
-    st.header("Security & Audit Monitoring")
+    st.header("Security & Audit")
     st.caption(
-        "Admin-only operational visibility across authentication, RBAC, MCP, AI governance, "
-        "dataset validation, and tamper-evident audit logs. No secrets or PII are displayed."
+        "Your personal session status, encrypted dataset security posture, upload history, and "
+        "account activity log. Server credentials and other users' data are never displayed."
     )
 
-    meta = dataset_metadata or {}
-    dataset_name = meta.get("source_name", "bank_customers.csv")
-    input_mode = meta.get("input_mode", "Sample Dataset")
-    is_encrypted_stage = str(active_dataset_path or "").lower().endswith(".enc")
-
-    # 1. Live Connection & Security Status Indicators
-    st.subheader("System Security Status")
     col_refresh, _ = st.columns([1.2, 3.8])
     with col_refresh:
-        refresh_clicked = st.button("Refresh Live Security Checks", key="refresh_security_checks_btn")
+        refresh_clicked = st.button("Refresh Connection Check", key="refresh_security_checks_btn")
 
-    auth_status = "Connected" if is_auth_configured() else "Not configured"
-    authz_status = "Active"
-    dataset_status = "Validated" if validation_passed else "Invalid"
+    server_provider = get_default_provider()
+    provider_summary = get_server_provider_summary(server_provider)
+    external_ai_on = is_external_ai_enabled()
 
-    cache_key = f"sec_mcp::{dataset_name}::{active_dataset_path or 'default'}::{user_id}"
+    if not external_ai_on:
+        ai_status = "Disabled"
+        ai_detail = "External AI disabled; Direct MCP active"
+    elif provider_summary["has_server_key"]:
+        ai_status = "Configured"
+        ai_detail = f"{server_provider} | {provider_summary['model']} (Server Env)"
+    else:
+        ai_status = "Not Configured"
+        ai_detail = f"Set {provider_summary['env_key_name']} in .env"
+
+    dataset_id = active_record.dataset_id if active_record else None
+    cache_key = f"sec_mcp::{user_id}::{dataset_id or 'none'}"
     cached_mcp = st.session_state.get("sec_mcp_status")
     if refresh_clicked or not isinstance(cached_mcp, dict) or cached_mcp.get("key") != cache_key:
         mcp_res = check_mcp_connection(
-            dataset_path=active_dataset_path,
-            caller_role=user_role,
+            caller_role=ROLE_USER,
             caller_id=user_id,
+            session_id=session_id,
+            dataset_id=dataset_id,
             correlation_id=correlation_id,
         )
         st.session_state["sec_mcp_status"] = {"key": cache_key, "res": mcp_res}
     else:
         mcp_res = cached_mcp["res"]
-    mcp_status = "Connected" if mcp_res.get("connected") else "Disconnected"
 
-    server_provider = get_default_provider()
-    provider_summary = get_server_provider_summary(server_provider)
-    active_model = provider_summary["model"]
-    external_ai_on = is_external_ai_enabled()
-    cfg_errors = validate_provider_configuration(
-        provider=server_provider,
-        model=active_model,
-        base_url=provider_summary["base_url"],
-    )
-
-    if not external_ai_on:
-        ai_status = "Disabled"
-        ai_detail = "External AI disabled; MCP Direct active"
-    elif cfg_errors or not provider_summary["has_server_key"]:
-        ai_status = "Error"
-        ai_detail = "Config error" if cfg_errors else "Missing server API key"
+    if mcp_res.get("connected"):
+        mcp_status = "Connected"
+    elif not dataset_id:
+        mcp_status = "No Active Dataset"
     else:
-        expected_live_key = f"{server_provider}::{active_model}::{provider_summary['base_url']}"
-        cached_live = st.session_state.get("ai_live_check")
-        live_res = (
-            cached_live.get("result")
-            if isinstance(cached_live, dict) and cached_live.get("key") == expected_live_key
-            else None
-        )
-        if refresh_clicked:
-            live_res = check_ai_provider_connection(
-                provider=server_provider,
-                external_ai_enabled=external_ai_on,
-            )
-            st.session_state["ai_live_check"] = {
-                "key": expected_live_key,
-                "result": live_res,
-            }
-        if isinstance(live_res, dict) and live_res.get("connected"):
-            ai_status = "Connected"
-            ai_detail = f"{server_provider} | {active_model}"
-        elif isinstance(live_res, dict) and not live_res.get("connected"):
-            ai_status = "Error"
-            ai_detail = live_res.get("status_label", "Endpoint check failed")
-        else:
-            ai_status = "Ready (Unverified)"
-            ai_detail = f"{server_provider} | Click Refresh to probe"
+        mcp_status = "Disconnected"
+    dataset_label = active_record.original_filename if active_record else "None Uploaded"
+    dataset_status = "Validated & Encrypted" if active_record else "No Active Dataset"
 
-    i1, i2, i3, i4, i5 = st.columns(5)
-    i1.metric("Authentication", auth_status, delta="Argon2id + HMAC", delta_color="off")
-    i2.metric("Authorization", authz_status, delta="RBAC (3 roles)", delta_color="off")
+    i1, i2, i3, i4 = st.columns(4)
+    i1.metric("Authentication", "Connected", delta="Argon2id + DB Session", delta_color="off")
+    i2.metric("Access Isolation", "User-Scoped", delta="Own datasets & logs only", delta_color="off")
     i3.metric(
-        "MCP",
+        "MCP Analytics",
         mcp_status,
-        delta=f"{mcp_res.get('tool_count', 0)} tools | {mcp_res.get('transport', 'stdio')}",
+        delta=f"{mcp_res.get('tool_count', 0)} read-only tools",
         delta_color="off",
     )
-    i4.metric("AI provider", ai_status, delta=ai_detail, delta_color="off")
-    i5.metric("Dataset", dataset_status, delta=dataset_name, delta_color="off")
+    i4.metric("AI Service", ai_status, delta=ai_detail, delta_color="off")
 
-    # 2. Governance & Dataset Security Posture
-    st.subheader("Governance & Dataset Security Posture")
-    g1, g2, g3 = st.columns(3)
+    st.subheader("Active Dataset & Encryption Posture")
+    max_mb = round(get_max_upload_bytes() / (1024 * 1024), 1)
+    g1, g2 = st.columns(2)
     with g1:
         st.info(
-            f"**Active Approved Model:** `{active_model}`\n\n"
-            f"**Approved Provider:** `{provider_summary['provider_label']}`"
+            f"**Active Dataset:** `{dataset_label}`\n\n"
+            f"**Validation & Isolation:** `{dataset_status}` | **User Scope:** `{user_id[:10]}...`"
         )
     with g2:
-        max_mb = round(get_max_upload_bytes() / (1024 * 1024), 1)
-        storage_mode = (
-            "AES-256-GCM Encrypted (.enc)" if is_encrypted_stage else "Baseline CSV (Read-Only)"
-        )
         st.info(
-            f"**Dataset Security:** `{dataset_status}` ({input_mode})\n\n"
-            f"**Staging Protection:** `{storage_mode}` | Max Upload: `{max_mb} MB`"
-        )
-    with g3:
-        integrity = verify_audit_log_integrity()
-        integrity_label = "Verified" if integrity["valid"] else "Tampering Detected"
-        st.info(
-            f"**Audit Chain Integrity:** `{integrity_label}`\n\n"
-            f"**Retention Policy:** `{get_retention_days()} days` "
-            f"({integrity['entries_checked']} entries)"
+            f"**Storage Protection:** `AES-256-GCM Encrypted (.enc)` | **Max Upload:** `{max_mb} MB`\n\n"
+            f"**Audit Log Retention:** `{get_retention_days()} days` (Hash-Chained)"
         )
 
-    # 3. Active User Sessions
-    st.subheader("Active User Sessions")
-    active_sessions = DEFAULT_SESSION_MANAGER.list_active_sessions()
-    if active_sessions:
-        st.dataframe(pd.DataFrame(active_sessions), use_container_width=True, hide_index=True)
+    st.subheader("Your Active Sessions")
+    own_sessions = DEFAULT_SESSION_MANAGER.list_own_sessions(user_id)
+    if own_sessions:
+        st.dataframe(pd.DataFrame(own_sessions), use_container_width=True, hide_index=True)
     else:
-        st.caption("No active sessions found in the current server process.")
+        st.caption("No active sessions recorded.")
 
-    # 4. Login Activity, Failed Auth & Audit Summaries
-    st.subheader("Audit Activity & Recent Security Events")
-    events = read_audit_events(caller_role=user_role, limit=300)
+    st.subheader("Your Dataset Upload History")
+    uploads = list_user_datasets(user_id)
+    if uploads:
+        upload_rows = [
+            {
+                "Filename": rec.original_filename,
+                "Format": rec.file_format,
+                "Records": rec.row_count,
+                "Validation": rec.validation_status,
+                "Status": rec.dataset_status,
+                "Uploaded (UTC)": rec.uploaded_at,
+            }
+            for rec in uploads
+        ]
+        st.dataframe(pd.DataFrame(upload_rows), use_container_width=True, hide_index=True)
+    else:
+        st.info("You have not uploaded any datasets yet.")
 
+    st.subheader("Your Security & Activity Events")
+    events = read_audit_events(caller_user_id=user_id, caller_role=ROLE_USER, limit=200)
     total_events = len(events)
     login_success = sum(1 for e in events if e.get("action") == "auth.login")
-    login_failed = sum(1 for e in events if e.get("action") == "auth.login_failed")
-    authz_denied = sum(1 for e in events if e.get("action") == "authz.denied")
+    upload_events = sum(1 for e in events if e.get("action") in {"dataset.upload", "dataset.restore"})
+    ai_events = sum(1 for e in events if e.get("action") == "ai.question")
 
     a1, a2, a3, a4 = st.columns(4)
-    a1.metric("Recorded Audit Events", f"{total_events:,}")
-    a2.metric("Successful Logins", f"{login_success:,}")
-    a3.metric("Failed Auth Attempts", f"{login_failed:,}")
-    a4.metric("Authorization Denials", f"{authz_denied:,}")
+    a1.metric("Your Recorded Events", f"{total_events:,}")
+    a2.metric("Logins", f"{login_success:,}")
+    a3.metric("Dataset Uploads / Restores", f"{upload_events:,}")
+    a4.metric("AI / MCP Queries", f"{ai_events:,}")
 
     if not events:
-        st.info("No audit events recorded yet.")
+        st.info("No activity events recorded for your account yet.")
         return
 
     summary_counts = Counter((e.get("action", ""), e.get("outcome", "")) for e in events)
@@ -196,7 +155,7 @@ def render_security_audit_page(
         ]
     )
 
-    tab_events, tab_summary = st.tabs(["Recent Security Events", "Audit Event Summary"])
+    tab_events, tab_summary = st.tabs(["Your Recent Events", "Activity Summary"])
     with tab_summary:
         st.dataframe(summary_df, use_container_width=True, hide_index=True)
 
@@ -212,8 +171,6 @@ def render_security_audit_page(
         filtered_events = [
             {
                 "Timestamp (UTC)": e.get("timestamp", ""),
-                "User": e.get("user_id", ""),
-                "Role": e.get("role", ""),
                 "Action": e.get("action", ""),
                 "Resource": e.get("resource", ""),
                 "Outcome": e.get("outcome", ""),
@@ -225,10 +182,3 @@ def render_security_audit_page(
             and (sel_outcome == "All" or e.get("outcome") == sel_outcome)
         ]
         st.dataframe(pd.DataFrame(filtered_events[:100]), use_container_width=True, hide_index=True)
-
-    if st.button("Prune Expired Audit Logs", key="prune_audit_logs_btn"):
-        prune_res = prune_expired_logs(caller_role=user_role)
-        st.success(
-            f"Retention enforcement complete: {prune_res['kept']} kept, "
-            f"{prune_res['removed']} expired entries removed."
-        )

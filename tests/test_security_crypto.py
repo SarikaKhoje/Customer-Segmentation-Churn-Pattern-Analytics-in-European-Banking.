@@ -1,4 +1,4 @@
-"""Phase 3 security tests for AES-256-GCM encryption at rest, secrets, and TLS validation."""
+"""Security tests for AES-256-GCM encryption at rest, persistent dataset key, and TLS."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ import pandas as pd
 import pytest
 
 from ai_assistant.mcp_bridge import call_mcp_tool
-from security.auth import create_user, load_users
-from security.authz import ROLE_MANAGER
+from security.auth import create_user_account
+from security.authz import ROLE_USER
 from security.crypto import (
     ENCRYPTION_KEY_ENV_VAR,
     EncryptionError,
@@ -21,6 +21,7 @@ from security.crypto import (
     validate_tls_endpoint,
     write_encrypted_file,
 )
+from security.dataset_store import save_and_activate_dataset
 
 
 def test_aes256_gcm_roundtrip_and_tamper_detection(tmp_path: Path) -> None:
@@ -30,13 +31,11 @@ def test_aes256_gcm_roundtrip_and_tamper_detection(tmp_path: Path) -> None:
     plaintext = b"Sensitive banking dataset bytes"
     blob1 = encrypt_bytes(plaintext, key=key, associated_data=b".csv")
     blob2 = encrypt_bytes(plaintext, key=key, associated_data=b".csv")
-    assert blob1 != blob2  # Random 96-bit nonce per encryption
+    assert blob1 != blob2
     assert is_encrypted_payload(blob1) is True
     assert plaintext not in blob1
-
     assert decrypt_bytes(blob1, key=key, associated_data=b".csv") == plaintext
 
-    # Wrong AAD or tampered ciphertext or wrong key must fail authentication.
     with pytest.raises(EncryptionError):
         decrypt_bytes(blob1, key=key, associated_data=b".xlsx")
     with pytest.raises(EncryptionError):
@@ -49,24 +48,16 @@ def test_aes256_gcm_roundtrip_and_tamper_detection(tmp_path: Path) -> None:
     assert read_encrypted_file(enc_path, key=key) == plaintext
 
 
-def test_encrypted_user_store_at_rest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    users_file = tmp_path / "users.json"
-    monkeypatch.setenv(ENCRYPTION_KEY_ENV_VAR, "64" * 32)  # 64-char hex 256-bit key
-
-    create_user("mgr", "ManagerPass!2026", ROLE_MANAGER, users_file=users_file)
-    disk_bytes = users_file.read_bytes()
-    assert is_encrypted_payload(disk_bytes) is True
-    assert b"mgr" not in disk_bytes
-    assert b"Bank Manager" not in disk_bytes
-
-    loaded = load_users(users_file)
-    assert loaded["mgr"]["role"] == ROLE_MANAGER
-
-
-def test_mcp_reads_aes256_encrypted_staged_upload_without_plaintext_on_disk(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_mcp_reads_aes256_encrypted_user_dataset_without_plaintext_on_disk(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(ENCRYPTION_KEY_ENV_VAR, "staging-secret-key-2026")
+    user = create_user_account(
+        full_name="Crypto Tester",
+        email="crypto@bank.eu",
+        password="StrongUser!2026",
+        confirm_password="StrongUser!2026",
+    )
     df = pd.DataFrame(
         [
             {
@@ -104,14 +95,28 @@ def test_mcp_reads_aes256_encrypted_staged_upload_without_plaintext_on_disk(
         ]
     )
     csv_bytes = df.to_csv(index=False).encode("utf-8")
-    enc_path = tmp_path / "active_upload_demo.csv.enc"
-    write_encrypted_file(enc_path, csv_bytes, associated_data=b".csv")
+    _, rec, validation = save_and_activate_dataset(
+        user_id=user["user_id"],
+        file_bytes=csv_bytes,
+        original_filename="encrypted_portfolio.csv",
+    )
+    assert validation.is_valid and rec is not None
 
-    raw_disk = enc_path.read_bytes()
+    import os
+
+    blob_files = list((Path(os.environ["CHURN_USER_DATASETS_DIR"]) / user["user_id"]).glob("*.enc"))
+    assert len(blob_files) == 1
+    raw_disk = blob_files[0].read_bytes()
+    assert is_encrypted_payload(raw_disk) is True
     assert b"EncryptedSurnameTest" not in raw_disk
     assert b"77001122" not in raw_disk
 
-    res = call_mcp_tool("get_overall_churn", dataset_path=enc_path, caller_role=ROLE_MANAGER)
+    res = call_mcp_tool(
+        "get_overall_churn",
+        caller_role=ROLE_USER,
+        caller_id=user["user_id"],
+        dataset_id=rec.dataset_id,
+    )
     assert res["status"] == "ok"
     assert res["kpis"]["total_customers"] == 2
     assert res["kpis"]["overall_churn_rate_pct"] == 50.0
