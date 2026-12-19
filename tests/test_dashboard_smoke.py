@@ -1,10 +1,11 @@
-"""Automated Streamlit AppTest checks across auth screens, user workspace, and all 9 pages."""
+"""Automated Streamlit AppTest checks across auth screens, user workspace, and all 8 pages."""
 
 from __future__ import annotations
 
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from dashboard.sidebar import _compute_user_initials, format_nav_label
 from security.auth import DEFAULT_SESSION_MANAGER, create_user_account
 from security.authz import ROLE_USER
 from security.dataset_store import import_sample_dataset_for_user
@@ -18,7 +19,6 @@ ALL_COMMON_PAGES = (
     "Financial Analysis",
     "Customer Explorer",
     "AI Churn Analyst",
-    "Security & Audit",
 )
 
 
@@ -46,9 +46,31 @@ def _login_as(email: str, password: str) -> AppTest:
 def test_unauthenticated_and_forged_session_state_blocked() -> None:
     at = AppTest.from_file("app.py", default_timeout=25).run()
     assert not at.exception
-    # Only Auth Access selector exists on login screen, no dashboard sidebar navigation.
-    assert set(at.radio[0].options) == {"Login", "Create Account", "Forgot Password", "Reset Password"}
+    # Segmented auth toggle only ('Sign Up' / 'Log In'), no Google OAuth button, no dashboard sidebar.
+    assert set(at.radio[0].options) == {"Sign Up", "Log In"}
     assert len(at.sidebar.radio) == 0
+    auth_markup = "\n".join(el.value for el in at.markdown)
+    assert "Welcome back" in auth_markup
+    assert "Log in to access your banking analytics dashboard." in auth_markup
+    assert "Continue with Google" not in auth_markup
+    assert at.text_input(key="login_password").proto.type == 1  # Password input (native eye toggle)
+
+    # Invalid login attempt renders clear error without authenticating.
+    at.text_input(key="login_email").set_value("user1@bank.eu")
+    at.text_input(key="login_password").set_value("WrongPassword!99")
+    at.button[0].click().run()
+    assert len(at.sidebar.radio) == 0
+    assert any("Invalid email or password." in e.value for e in at.error)
+
+    # Forgot Password flow switches cleanly and returns to Log In.
+    at.button(key="goto_forgot_pw_btn").click().run()
+    forgot_markup = "\n".join(el.value for el in at.markdown)
+    assert "Forgot password" in forgot_markup
+    at.text_input(key="forgot_email").set_value("user1@bank.eu")
+    at.button[0].click().run()
+    assert any("password reset instructions" in s.value.lower() for s in at.success)
+    at.button(key="forgot_back_login_btn").click().run()
+    assert set(at.radio[0].options) == {"Sign Up", "Log In"}
 
     at.session_state["role"] = "Admin"
     at.session_state["authenticated"] = True
@@ -60,8 +82,13 @@ def test_unauthenticated_and_forged_session_state_blocked() -> None:
 
 def test_create_account_and_empty_dataset_onboarding_ui() -> None:
     at = AppTest.from_file("app.py", default_timeout=25).run()
-    at.radio[0].set_value("Create Account").run()
+    at.radio[0].set_value("Sign Up").run()
     assert not at.exception
+    signup_markup = "\n".join(el.value for el in at.markdown)
+    assert "Create your account" in signup_markup
+    assert "Start analyzing customer churn and discovering banking insights." in signup_markup
+    assert at.text_input(key="reg_password").proto.type == 1
+    assert at.text_input(key="reg_confirm_password").proto.type == 1
 
     at.text_input(key="reg_full_name").set_value("New Evaluator")
     at.text_input(key="reg_email").set_value("evaluator@bank.eu")
@@ -70,8 +97,10 @@ def test_create_account_and_empty_dataset_onboarding_ui() -> None:
     at.button[0].click().run()
     assert any("Account created successfully" in s.value for s in at.success)
 
-    # New user starts with clean empty dataset state (does NOT silently load global CSV).
+    # New user starts with clean empty dataset state and persists across rerun.
     at_logged = _login_as("evaluator@bank.eu", "StrongEval!2026")
+    assert any("do not have an active dataset yet" in i.value for i in at_logged.info)
+    at_logged.run()
     assert any("do not have an active dataset yet" in i.value for i in at_logged.info)
 
     # Explicit import sample CTA populates the user's private workspace cleanly.
@@ -80,7 +109,7 @@ def test_create_account_and_empty_dataset_onboarding_ui() -> None:
     assert set(at_logged.sidebar.radio[0].options) == set(ALL_COMMON_PAGES)
 
 
-def test_all_nine_pages_render_for_user_without_api_key_controls_or_secret_leaks(
+def test_all_eight_pages_render_for_user_without_api_key_controls_or_secret_leaks(
     seed_default_user: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     secret_key = "AIzaFrontendLeakGuardTestKey8888"
@@ -91,6 +120,7 @@ def test_all_nine_pages_render_for_user_without_api_key_controls_or_secret_leaks
 
     at = _login_as("user1@bank.eu", "StrongUser!2026")
     assert set(at.sidebar.radio[0].options) == set(ALL_COMMON_PAGES)
+    assert "Security & Audit" not in at.sidebar.radio[0].options
 
     for page_name in ALL_COMMON_PAGES:
         at.sidebar.radio[0].set_value(page_name).run()
@@ -100,13 +130,6 @@ def test_all_nine_pages_render_for_user_without_api_key_controls_or_secret_leaks
         assert "ai_api_key_override" not in input_keys
         assert "admin_api_key_input" not in input_keys
         assert "ai_base_url_override" not in input_keys
-
-    # Verify Security & Audit renders user-scoped metrics cleanly.
-    metrics = {m.label: m.value for m in at.metric}
-    assert metrics["Authentication"] == "Connected"
-    assert metrics["Access Isolation"] == "User-Scoped"
-    assert metrics["MCP Analytics"] == "Connected"
-    assert metrics["AI Service"] == "Configured"
 
     all_rendered = "\n".join(
         [el.value for el in at.markdown]
@@ -123,3 +146,33 @@ def test_all_nine_pages_render_for_user_without_api_key_controls_or_secret_leaks
     assert len(at.sidebar.radio) == 0
     assert DEFAULT_SESSION_MANAGER.list_own_sessions(seed_default_user["user_id"]) == []
     assert ROLE_USER == "User"
+
+
+def test_fintech_sidebar_renders_brand_user_profile_and_dataset_cards(
+    seed_default_user: dict,
+) -> None:
+    assert _compute_user_initials("Bank User One", "user1@bank.eu") == "BO"
+    assert _compute_user_initials("", "analyst@bank.eu") == "AN"
+    for page_name in ALL_COMMON_PAGES:
+        assert page_name in format_nav_label(page_name)
+
+    # Without an active dataset, sidebar renders brand header, dynamic profile card, and empty card.
+    at_empty = _login_as("user1@bank.eu", "StrongUser!2026")
+    sidebar_html = "\n".join(el.value for el in at_empty.sidebar.markdown)
+    assert "BANKING ANALYTICS" in sidebar_html
+    assert "Customer Intelligence Platform" in sidebar_html
+    assert ">BO<" in sidebar_html
+    assert "Bank User One" in sidebar_html
+    assert "user1@bank.eu" in sidebar_html
+    assert "User" in sidebar_html
+    assert "Active · ~" in sidebar_html
+    assert "No active dataset" in sidebar_html
+    assert set(at_empty.sidebar.radio[0].options) == set(ALL_COMMON_PAGES)
+
+    # With an active dataset imported, sidebar displays the active FinTech dataset card.
+    import_sample_dataset_for_user(user_id=seed_default_user["user_id"])
+    at_active = _login_as("user1@bank.eu", "StrongUser!2026")
+    active_sidebar_html = "\n".join(el.value for el in at_active.sidebar.markdown)
+    assert "bank_customers.csv" in active_sidebar_html
+    assert "Active Dataset" in active_sidebar_html
+    assert "10,000" in active_sidebar_html

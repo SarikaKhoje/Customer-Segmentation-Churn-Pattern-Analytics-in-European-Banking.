@@ -248,7 +248,7 @@ def test_authorization_enforces_user_role_ownership_and_rejects_legacy_roles(
 ) -> None:
     assert can_access_page(ROLE_USER, "Overview") is True
     assert can_access_page(ROLE_USER, "AI Churn Analyst") is True
-    assert can_access_page(ROLE_USER, "Security & Audit") is True
+    assert can_access_page(ROLE_USER, "Security & Audit") is False
     assert can_access_page("Admin", "Overview") is False
     assert can_access_page("Bank Manager", "Overview") is False
 

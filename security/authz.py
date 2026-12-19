@@ -31,7 +31,6 @@ COMMON_DASHBOARD_PAGES: frozenset[str] = frozenset(
         "Financial Analysis",
         "Customer Explorer",
         "AI Churn Analyst",
-        "Security & Audit",
     }
 )
 

@@ -148,7 +148,10 @@ def render_chatbot_sidebar_history(*, user_id: str, dataset_id: str) -> None:
     convs = list_user_conversations(user_id, dataset_id=dataset_id)
     if len(convs) <= 1:
         return
-    st.sidebar.subheader("Conversations")
+    with st.sidebar:
+        from dashboard.sidebar import render_sidebar_section_label
+
+        render_sidebar_section_label("Conversations")
     conv_map = {c["conversation_id"]: c for c in convs}
     conv_ids = list(conv_map.keys())
     active_id = st.session_state.get("chatbot_active_id")

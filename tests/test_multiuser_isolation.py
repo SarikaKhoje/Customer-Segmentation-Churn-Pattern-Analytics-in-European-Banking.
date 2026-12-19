@@ -359,34 +359,32 @@ def test_ai_answers_and_conversations_strictly_isolated_per_user(
     with pytest.raises(AuthorizationError):
         render_customer_explorer_page(pd.DataFrame(), user_id=sess_a.user_id, user_role="Admin")
 
-    # End-to-end AppTest UI check: User A and User B see only their own analytics & audit records.
+    # End-to-end AppTest UI check: User A and User B see only their own analytics & datasets.
     at_a = AppTest.from_file("app.py", default_timeout=25).run()
     at_a.text_input(key="login_email").set_value("aia@bank.eu")
     at_a.text_input(key="login_password").set_value("StrongAI!2026")
     at_a.button[0].click().run()
     assert "100.00%" in "\n".join(m.value for m in at_a.metric)
-    at_a.sidebar.radio[0].set_value("Security & Audit").run()
-    sec_a_text = "\n".join(
-        [m.value for m in at_a.metric]
-        + [i.value for i in at_a.info]
-        + [d.value.to_string() for d in at_a.dataframe]
-    )
-    assert "a.csv" in sec_a_text
-    assert "b.csv" not in sec_a_text
-    assert "aib@bank.eu" not in sec_a_text
+    assert "Security & Audit" not in at_a.sidebar.radio[0].options
+    ui_a_text = "\n".join(el.value for el in at_a.sidebar.markdown)
+    assert "a.csv" in ui_a_text
+    assert "b.csv" not in ui_a_text
+    assert "aib@bank.eu" not in ui_a_text
 
     at_b = AppTest.from_file("app.py", default_timeout=25).run()
     at_b.text_input(key="login_email").set_value("aib@bank.eu")
     at_b.text_input(key="login_password").set_value("StrongAI!2026")
     at_b.button[0].click().run()
     assert "50.00%" in "\n".join(m.value for m in at_b.metric)
-    at_b.sidebar.radio[0].set_value("Security & Audit").run()
-    sec_b_text = "\n".join(
-        [m.value for m in at_b.metric]
-        + [i.value for i in at_b.info]
-        + [d.value.to_string() for d in at_b.dataframe]
-    )
-    assert "b.csv" in sec_b_text
-    assert "a.csv" not in sec_b_text
-    assert "aia@bank.eu" not in sec_b_text
+    assert "Security & Audit" not in at_b.sidebar.radio[0].options
+    ui_b_text = "\n".join(el.value for el in at_b.sidebar.markdown)
+    assert "b.csv" in ui_b_text
+    assert "a.csv" not in ui_b_text
+    assert "aia@bank.eu" not in ui_b_text
+
+    # Backend audit logging still records and isolates events per authenticated user.
+    audit_a_json = json.dumps(read_audit_events(caller_user_id=sess_a.user_id, caller_role=ROLE_USER))
+    audit_b_json = json.dumps(read_audit_events(caller_user_id=sess_b.user_id, caller_role=ROLE_USER))
+    assert "auth.login" in audit_a_json and "b.csv" not in audit_a_json
+    assert "auth.login" in audit_b_json and "a.csv" not in audit_b_json
     assert os.environ.get("CHURN_DB_PATH") is not None
