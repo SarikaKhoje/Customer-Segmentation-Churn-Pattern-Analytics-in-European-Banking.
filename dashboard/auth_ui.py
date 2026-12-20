@@ -8,16 +8,22 @@ import textwrap
 
 import streamlit as st
 
-from dashboard.persistence import emit_browser_cookie_script, read_browser_session_cookie
+from dashboard.persistence import (
+    clear_dashboard_query_params,
+    emit_browser_cookie_script,
+    read_browser_session_cookie,
+)
 from dashboard.theme import STREAMLIT_CHROME_HIDE_CSS
 from security.audit import log_audit_event, new_correlation_id
 from security.auth import (
     DEFAULT_SESSION_MANAGER,
+    AuthenticatedSession,
     create_user_account,
     is_smtp_configured,
     normalize_email,
     request_password_reset,
     reset_password_with_token,
+    validate_email_address,
 )
 from security.authz import ROLE_USER
 
@@ -283,12 +289,47 @@ def _render_card_heading(title: str, subtitle: str) -> None:
     )
 
 
+def _detect_deployed_base_url() -> str | None:
+    """Infer deployed https:// base URL from request headers when configured URL is unset."""
+    try:
+        headers = st.context.headers
+        origin = str(headers.get("Origin") or "").strip()
+        if origin.startswith("https://") and "localhost" not in origin and "127.0.0.1" not in origin:
+            return origin.rstrip("/")
+        host = str(headers.get("X-Forwarded-Host") or headers.get("Host") or "").strip()
+        if host and not host.startswith(("localhost", "127.0.0.1", "[::1]")):
+            return f"https://{host}"
+    except Exception:
+        pass
+    return None
+
+
+def _establish_authenticated_session(
+    session: AuthenticatedSession,
+    corr_id: str,
+    on_login_clear: Callable[[], None] | None = None,
+) -> None:
+    """Initialize authenticated Streamlit state and schedule persistent browser cookie sync."""
+    if on_login_clear is not None:
+        on_login_clear()
+    clear_auth_ui_state()
+    st.session_state.pop("auth_reset_success_msg", None)
+    st.session_state["auth_token"] = session.token
+    st.session_state["session_correlation_id"] = corr_id
+    st.session_state["_sync_auth_cookie"] = True
+    st.session_state.pop("_clear_auth_cookie", None)
+    st.session_state.pop("_just_logged_out", None)
+
+
 def _render_login_form(on_login_clear: Callable[[], None] | None = None) -> None:
     """Render 'Welcome back' login form with mint green primary button and Forgot Password link."""
     _render_card_heading(
         "Welcome back",
         "Log in to access your banking analytics dashboard.",
     )
+    reset_msg = st.session_state.pop("auth_reset_success_msg", None)
+    if reset_msg:
+        st.success(reset_msg)
     with st.form("login_form", clear_on_submit=False):
         email = st.text_input(
             "Email",
@@ -317,9 +358,7 @@ def _render_login_form(on_login_clear: Callable[[], None] | None = None) -> None
             )
             st.error("Invalid email or password.")
         else:
-            if on_login_clear is not None:
-                on_login_clear()
-            clear_auth_ui_state()
+            _establish_authenticated_session(session, corr_id, on_login_clear=on_login_clear)
             log_audit_event(
                 user_id=session.user_id,
                 role=session.role,
@@ -328,11 +367,6 @@ def _render_login_form(on_login_clear: Callable[[], None] | None = None) -> None
                 outcome="success",
                 correlation_id=corr_id,
             )
-            st.session_state["auth_token"] = session.token
-            st.session_state["session_correlation_id"] = corr_id
-            st.session_state["_sync_auth_cookie"] = True
-            st.session_state.pop("_clear_auth_cookie", None)
-            st.session_state.pop("_just_logged_out", None)
             st.session_state.pop("login_password", None)
             st.rerun()
 
@@ -343,8 +377,8 @@ def _render_login_form(on_login_clear: Callable[[], None] | None = None) -> None
             st.rerun()
 
 
-def _render_signup_form() -> None:
-    """Render 'Create your account' registration form preserving Argon2id User onboarding."""
+def _render_signup_form(on_login_clear: Callable[[], None] | None = None) -> None:
+    """Render 'Create your account' registration form with immediate automatic sign-in."""
     _render_card_heading(
         "Create your account",
         "Start analyzing customer churn and discovering banking insights.",
@@ -392,9 +426,27 @@ def _render_signup_form() -> None:
                 outcome="success",
                 correlation_id=corr_id,
             )
+            session = DEFAULT_SESSION_MANAGER.authenticate(email=created["email"], password=reg_password)
             for key in ("reg_password", "reg_confirm_password"):
                 st.session_state.pop(key, None)
-            st.success("Account created successfully! Switch to **Log In** above to sign in.")
+            if session is None:
+                st.error("Account created, but automatic sign-in failed. Please log in manually.")
+                return
+            clear_dashboard_query_params()
+            _establish_authenticated_session(session, corr_id, on_login_clear=on_login_clear)
+            st.session_state["auth_flash_welcome"] = (
+                "Account created successfully! Welcome to your European Banking Analytics workspace."
+            )
+            log_audit_event(
+                user_id=session.user_id,
+                role=session.role,
+                action="auth.login",
+                resource="auth_session",
+                outcome="success",
+                correlation_id=corr_id,
+                details={"auto_login_after_signup": True},
+            )
+            st.rerun()
         except ValueError as exc:
             log_audit_event(
                 user_id=_anonymized_email_actor(reg_email),
@@ -421,28 +473,44 @@ def _render_forgot_password_form() -> None:
             key="forgot_email",
         )
         forgot_submitted = st.form_submit_button(
-            "Send password reset link",
+            "Send Reset Link",
             type="primary",
             use_container_width=True,
         )
 
     if forgot_submitted:
         corr_id = new_correlation_id()
-        res = request_password_reset(forgot_email)
-        log_audit_event(
-            user_id=_anonymized_email_actor(forgot_email),
-            role="anonymous",
-            action="auth.password_reset_request",
-            resource="password_reset",
-            outcome="success",
-            correlation_id=corr_id,
-        )
-        st.success(res["message"])
-        if not is_smtp_configured():
-            st.warning(
-                "SMTP email delivery is not configured in server `.env`. "
-                "Configure `CHURN_SMTP_HOST` and `CHURN_SMTP_FROM` to dispatch reset links."
+        try:
+            clean_email = validate_email_address(forgot_email)
+        except ValueError as exc:
+            st.error(str(exc))
+            clean_email = ""
+        if clean_email:
+            res = request_password_reset(clean_email, app_base_url=_detect_deployed_base_url())
+            delivery_failed = bool(res.get("delivery_error"))
+            log_audit_event(
+                user_id=_anonymized_email_actor(clean_email),
+                role="anonymous",
+                action="auth.password_reset_request",
+                resource="password_reset",
+                outcome="failure" if (delivery_failed or res.get("rate_limited")) else "success",
+                correlation_id=corr_id,
             )
+            if res.get("rate_limited"):
+                st.warning(res["message"])
+            elif not is_smtp_configured():
+                st.warning(
+                    "SMTP email delivery is not configured on this server. "
+                    "Set `CHURN_SMTP_HOST` and `CHURN_SMTP_FROM` (or `SMTP_HOST` and `SMTP_FROM_EMAIL`) "
+                    "in `.env` or Streamlit Secrets to send reset emails."
+                )
+            elif delivery_failed:
+                st.error(
+                    "Unable to deliver the password reset email right now. "
+                    "Please check server SMTP configuration or try again later."
+                )
+            else:
+                st.success(res["message"])
 
     col_back, col_token = st.columns(2)
     with col_back:
@@ -456,7 +524,7 @@ def _render_forgot_password_form() -> None:
 
 
 def _render_reset_password_form(query_token: str) -> None:
-    """Render single-use token Reset Password form."""
+    """Render single-use token Reset Password form and redirect to Login on success."""
     _render_card_heading(
         "Set a new password",
         "Enter your reset token and choose a new password for your account.",
@@ -498,13 +566,17 @@ def _render_reset_password_form(query_token: str) -> None:
                 outcome="success",
                 correlation_id=corr_id,
             )
-            st.query_params.clear()
+            if "reset_token" in st.query_params:
+                del st.query_params["reset_token"]
             for key in ("reset_token_input", "reset_new_password", "reset_confirm_password"):
                 st.session_state.pop(key, None)
-            st.success(
+            st.session_state["auth_subview"] = None
+            st.session_state["auth_mode_toggle"] = "Log In"
+            st.session_state["auth_reset_success_msg"] = (
                 "Password updated successfully and active sessions invalidated. "
-                "Return to **Log In** to sign in with your new password."
+                "Please log in with your new password."
             )
+            st.rerun()
         except ValueError as exc:
             log_audit_event(
                 user_id="anonymous",
@@ -571,7 +643,7 @@ def render_auth_screens(on_login_clear: Callable[[], None] | None = None) -> Non
                 key="auth_mode_toggle",
             )
             if mode == "Sign Up":
-                _render_signup_form()
+                _render_signup_form(on_login_clear=on_login_clear)
             else:
                 _render_login_form(on_login_clear=on_login_clear)
 

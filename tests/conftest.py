@@ -14,3 +14,7 @@ def isolated_storage_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("CHURN_USER_DATASETS_DIR", str(tmp_path / "user_datasets"))
     monkeypatch.setenv("CHURN_DATASET_KEY_FILE", str(tmp_path / ".dataset_master.key"))
     monkeypatch.setenv("CHURN_USERS_FILE", str(tmp_path / "legacy_users.json"))
+
+    from security.auth import clear_reset_rate_limits
+
+    clear_reset_rate_limits()

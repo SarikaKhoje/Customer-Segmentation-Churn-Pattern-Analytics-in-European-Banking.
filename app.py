@@ -79,6 +79,7 @@ _TRANSIENT_SESSION_KEYS: tuple[str, ...] = (
     "_last_qp_page",
     "_sync_auth_cookie",
     "last_processed_upload_sig",
+    "auth_flash_welcome",
     "upload_flash_success",
     "upload_rejection_errors",
     "upload_rejection_name",
@@ -331,6 +332,9 @@ def main() -> None:
         st.error(str(exc))
         st.stop()
 
+    welcome_flash = st.session_state.pop("auth_flash_welcome", None)
+    if welcome_flash:
+        st.success(welcome_flash)
     flash_success = st.session_state.pop("upload_flash_success", None)
     if flash_success:
         st.success(flash_success)

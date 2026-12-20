@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import hashlib
 import hmac
 import os
 import re
 import secrets
 import smtplib
+import ssl
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -16,6 +19,7 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from argon2 import PasswordHasher
 from argon2.exceptions import Argon2Error, InvalidHash, VerificationError, VerifyMismatchError
@@ -30,6 +34,8 @@ SESSION_TTL_ENV_VAR = "CHURN_SESSION_TTL_SECONDS"
 RESET_TOKEN_TTL_ENV_VAR = "CHURN_RESET_TOKEN_TTL_SECONDS"
 DEFAULT_SESSION_TTL_SECONDS = 1800  # 30 minutes
 DEFAULT_RESET_TOKEN_TTL_SECONDS = 900  # 15 minutes
+DEFAULT_RESET_RATE_LIMIT_MAX = 5
+DEFAULT_RESET_RATE_LIMIT_WINDOW_SECONDS = 900
 
 _ARGON2_HASHER = PasswordHasher(
     time_cost=3,
@@ -43,10 +49,15 @@ _ARGON2_HASHER = PasswordHasher(
 # Ephemeral fallback secret for single-process local runs when CHURN_SESSION_SECRET is unset.
 _PROCESS_SESSION_SECRET = secrets.token_bytes(32)
 _DUMMY_HASH = _ARGON2_HASHER.hash("Dummy!TimingGuard2026#")
+_RESET_RATE_LOCK = threading.Lock()
+_RESET_ATTEMPTS_BY_KEY: dict[str, deque[float]] = {}
 
 _EMAIL_REGEX = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
 GENERIC_RESET_MESSAGE = (
     "If an account with that email address exists, password reset instructions have been sent."
+)
+RATE_LIMIT_RESET_MESSAGE = (
+    "Too many password reset requests. Please wait a few minutes before trying again."
 )
 
 
@@ -249,26 +260,95 @@ def _get_reset_token_ttl_seconds() -> int:
     return DEFAULT_RESET_TOKEN_TTL_SECONDS
 
 
+def _first_secret(*names: str, default: str = "") -> str:
+    """Return the first non-empty secret/env variable among candidate names."""
+    for name in names:
+        val = get_secret(name)
+        if val:
+            return val
+    return default
+
+
+def _normalize_reset_base_url(app_base_url: str | None = None) -> str:
+    """Resolve app base URL and upgrade non-localhost http:// links to https://."""
+    raw = (
+        (app_base_url or "").strip()
+        or _first_secret("CHURN_APP_BASE_URL", "APP_BASE_URL")
+        or "http://localhost:8501"
+    )
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "http" and host not in {"localhost", "127.0.0.1", "::1"}:
+        return raw.replace("http://", "https://", 1)
+    return raw
+
+
+def _is_reset_rate_limited(rate_key: str) -> bool:
+    """Enforce per-email sliding-window throttling on password reset requests."""
+    raw_max = _first_secret("CHURN_RESET_RATE_LIMIT_MAX")
+    raw_win = _first_secret("CHURN_RESET_RATE_LIMIT_WINDOW_SECONDS")
+    max_attempts = int(raw_max) if raw_max.isdigit() and int(raw_max) > 0 else DEFAULT_RESET_RATE_LIMIT_MAX
+    window_sec = (
+        int(raw_win)
+        if raw_win.isdigit() and int(raw_win) > 0
+        else DEFAULT_RESET_RATE_LIMIT_WINDOW_SECONDS
+    )
+    now = time.monotonic()
+    cutoff = now - window_sec
+    with _RESET_RATE_LOCK:
+        bucket = _RESET_ATTEMPTS_BY_KEY.setdefault(rate_key, deque())
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if len(bucket) >= max_attempts:
+            return True
+        bucket.append(now)
+    return False
+
+
+def clear_reset_rate_limits() -> None:
+    """Clear in-memory password reset rate-limit buckets (used by tests)."""
+    with _RESET_RATE_LOCK:
+        _RESET_ATTEMPTS_BY_KEY.clear()
+
+
 def is_smtp_configured() -> bool:
-    """Return True if SMTP host and sender address are configured via env vars."""
-    host = get_secret("CHURN_SMTP_HOST")
-    sender = get_secret("CHURN_SMTP_FROM") or get_secret("CHURN_SMTP_USERNAME")
+    """Return True if SMTP host and sender address are configured via env vars or secrets."""
+    host = _first_secret("CHURN_SMTP_HOST", "SMTP_HOST")
+    sender = _first_secret(
+        "CHURN_SMTP_FROM",
+        "SMTP_FROM_EMAIL",
+        "SMTP_FROM",
+        "CHURN_SMTP_USERNAME",
+        "SMTP_USERNAME",
+    )
     return bool(host and sender)
 
 
-def send_password_reset_email(recipient_email: str, reset_token: str) -> None:
-    """Send password reset instructions using environment-configured SMTP settings."""
-    host = get_secret("CHURN_SMTP_HOST")
-    port_raw = os.environ.get("CHURN_SMTP_PORT", "587").strip()
+def send_password_reset_email(
+    recipient_email: str,
+    reset_token: str,
+    *,
+    app_base_url: str | None = None,
+) -> None:
+    """Send password reset instructions using server-side SMTP settings."""
+    host = _first_secret("CHURN_SMTP_HOST", "SMTP_HOST")
+    port_raw = _first_secret("CHURN_SMTP_PORT", "SMTP_PORT", default="587")
     port = int(port_raw) if port_raw.isdigit() else 587
-    username = get_secret("CHURN_SMTP_USERNAME")
-    password = get_secret("CHURN_SMTP_PASSWORD")
-    sender = get_secret("CHURN_SMTP_FROM") or username
-    use_tls = os.environ.get("CHURN_SMTP_USE_TLS", "true").strip().lower() not in {"0", "false", "no"}
-    app_url = os.environ.get("CHURN_APP_BASE_URL", "http://localhost:8501").strip()
+    username = _first_secret("CHURN_SMTP_USERNAME", "SMTP_USERNAME")
+    password = _first_secret("CHURN_SMTP_PASSWORD", "SMTP_PASSWORD")
+    if password and "gmail.com" in host.lower():
+        compact_pw = password.replace(" ", "")
+        if len(compact_pw) == 16 and compact_pw.isalnum():
+            password = compact_pw
+    sender = _first_secret("CHURN_SMTP_FROM", "SMTP_FROM_EMAIL", "SMTP_FROM") or username
+    use_tls_raw = _first_secret("CHURN_SMTP_USE_TLS", "SMTP_USE_TLS", default="true").lower()
+    use_tls = use_tls_raw not in {"0", "false", "no"}
+    app_url = _normalize_reset_base_url(app_base_url)
 
     if not host or not sender:
         raise RuntimeError("SMTP password reset delivery is not configured on this server.")
+    if (username or "gmail.com" in host.lower()) and not password:
+        raise RuntimeError("SMTP authentication password is not configured on this server.")
 
     ttl_minutes = max(1, _get_reset_token_ttl_seconds() // 60)
     reset_link = f"{app_url.rstrip('/')}/?reset_token={reset_token}"
@@ -286,10 +366,18 @@ def send_password_reset_email(recipient_email: str, reset_token: str) -> None:
         "If you did not request this reset, you can safely ignore this email.\n"
     )
 
+    tls_context = ssl.create_default_context()
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, context=tls_context, timeout=15) as server:
+            if username and password:
+                server.login(username, password)
+            server.send_message(msg)
+        return
+
     with smtplib.SMTP(host, port, timeout=15) as server:
         server.ehlo()
         if use_tls:
-            server.starttls()
+            server.starttls(context=tls_context)
             server.ehlo()
         if username and password:
             server.login(username, password)
@@ -301,16 +389,33 @@ def request_password_reset(
     *,
     db_path: str | Path | None = None,
     email_sender: Callable[[str, str], None] | None = None,
+    app_base_url: str | None = None,
 ) -> dict[str, Any]:
     """Create a single-use, time-limited, SHA-256-hashed reset token without user enumeration.
 
-    Always returns the identical generic message regardless of whether ``email`` is registered.
-    Never returns raw reset tokens to callers or logs.
+    Always returns a generic response regardless of whether ``email`` is registered,
+    throttles excessive reset attempts, and never returns raw reset tokens to callers or logs.
     """
     try:
         clean_email = validate_email_address(email)
     except ValueError:
-        return {"accepted": True, "email_dispatched": False, "message": GENERIC_RESET_MESSAGE}
+        return {
+            "accepted": True,
+            "rate_limited": False,
+            "email_dispatched": False,
+            "delivery_error": None,
+            "message": GENERIC_RESET_MESSAGE,
+        }
+
+    rate_key = hashlib.sha256(clean_email.encode("utf-8")).hexdigest()
+    if _is_reset_rate_limited(rate_key):
+        return {
+            "accepted": False,
+            "rate_limited": True,
+            "email_dispatched": False,
+            "delivery_error": None,
+            "message": RATE_LIMIT_RESET_MESSAGE,
+        }
 
     raw_token = secrets.token_urlsafe(32)
     token_hash = _hash_reset_token(raw_token)
@@ -342,15 +447,25 @@ def request_password_reset(
     dispatched = False
     delivery_error: str | None = None
     if matched_email is not None:
-        sender_fn = email_sender or send_password_reset_email
         try:
-            sender_fn(matched_email, raw_token)
+            if email_sender is not None:
+                email_sender(matched_email, raw_token)
+            else:
+                send_password_reset_email(matched_email, raw_token, app_base_url=app_base_url)
             dispatched = True
         except Exception as exc:
-            delivery_error = str(exc)
+            err_text = str(exc)
+            smtp_pw = _first_secret("CHURN_SMTP_PASSWORD", "SMTP_PASSWORD")
+            if smtp_pw:
+                for secret_variant in {smtp_pw, smtp_pw.replace(" ", "")}:
+                    if secret_variant:
+                        err_text = err_text.replace(secret_variant, "[REDACTED]")
+            err_text = err_text.replace(raw_token, "[REDACTED]")
+            delivery_error = err_text or exc.__class__.__name__
 
     return {
         "accepted": True,
+        "rate_limited": False,
         "email_dispatched": dispatched,
         "delivery_error": delivery_error,
         "message": GENERIC_RESET_MESSAGE,

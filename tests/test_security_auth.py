@@ -276,3 +276,178 @@ def test_authorization_enforces_user_role_ownership_and_rejects_legacy_roles(
     assert resp.error is not None
     assert "Authentication required" in resp.error
     bootstrap_users_from_env()
+
+
+def test_reset_rate_limit_standard_smtp_env_https_and_ui_reset_redirect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from streamlit.testing.v1 import AppTest
+    from security.auth import (
+        RATE_LIMIT_RESET_MESSAGE,
+        _normalize_reset_base_url,
+        clear_reset_rate_limits,
+        is_smtp_configured,
+    )
+
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.eu")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "noreply@bank.eu")
+    assert is_smtp_configured() is True
+    assert _normalize_reset_base_url("http://bank-analytics.streamlit.app") == (
+        "https://bank-analytics.streamlit.app"
+    )
+    assert _normalize_reset_base_url("http://localhost:8501") == "http://localhost:8501"
+
+    create_user_account(
+        full_name="Rate Limit User",
+        email="ratelimit@bank.eu",
+        password="OldStrong!2026",
+        confirm_password="OldStrong!2026",
+    )
+    sent_tokens: list[str] = []
+    monkeypatch.setenv("CHURN_RESET_RATE_LIMIT_MAX", "2")
+    clear_reset_rate_limits()
+
+    r1 = request_password_reset(
+        "ratelimit@bank.eu",
+        email_sender=lambda _to, tok: sent_tokens.append(tok),
+    )
+    r2 = request_password_reset(
+        "ratelimit@bank.eu",
+        email_sender=lambda _to, tok: sent_tokens.append(tok),
+    )
+    r3 = request_password_reset(
+        "ratelimit@bank.eu",
+        email_sender=lambda _to, tok: sent_tokens.append(tok),
+    )
+    assert r1["accepted"] is True and r2["accepted"] is True
+    assert r3["rate_limited"] is True
+    assert r3["message"] == RATE_LIMIT_RESET_MESSAGE
+    assert len(sent_tokens) == 2
+
+    # Opening ?reset_token=... renders Reset Password form and redirects to Log In on success.
+    at_reset = AppTest.from_file("app.py", default_timeout=25)
+    at_reset.query_params["reset_token"] = sent_tokens[-1]
+    at_reset.run()
+    assert not at_reset.exception
+    at_reset.text_input(key="reset_new_password").set_value("BrandNew!2026")
+    at_reset.text_input(key="reset_confirm_password").set_value("BrandNew!2026")
+    at_reset.button[0].click().run()
+    assert not at_reset.exception
+    # Redirects back to Login (not auto-logged-in!) with clear confirmation.
+    assert len(at_reset.sidebar.radio) == 0
+    assert "reset_token" not in at_reset.query_params
+    assert any("Password updated successfully" in s.value for s in at_reset.success)
+
+    # New password works for Login.
+    at_reset.text_input(key="login_email").set_value("ratelimit@bank.eu")
+    at_reset.text_input(key="login_password").set_value("BrandNew!2026")
+    at_reset.button[0].click().run()
+    assert len(at_reset.sidebar.radio) == 1
+
+
+def test_smtp_reads_secrets_toml_uses_starttls_and_redacts_gmail_app_password(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import smtplib
+    import ssl
+    import streamlit as st
+    from security.auth import is_smtp_configured, send_password_reset_email
+    from security.crypto import get_secret
+
+    for env_key in (
+        "CHURN_SMTP_HOST",
+        "SMTP_HOST",
+        "CHURN_SMTP_PORT",
+        "SMTP_PORT",
+        "CHURN_SMTP_USERNAME",
+        "SMTP_USERNAME",
+        "CHURN_SMTP_PASSWORD",
+        "SMTP_PASSWORD",
+        "CHURN_SMTP_FROM",
+        "SMTP_FROM_EMAIL",
+        "SMTP_FROM",
+        "CHURN_SMTP_USE_TLS",
+        "SMTP_USE_TLS",
+        "CHURN_APP_BASE_URL",
+        "APP_BASE_URL",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    secrets_file = tmp_path / "secrets.toml"
+    secrets_file.write_text(
+        'CHURN_APP_BASE_URL = "https://banking-churn.streamlit.app"\n'
+        "\n[smtp]\n"
+        'SMTP_HOST = "smtp.gmail.com"\n'
+        "SMTP_PORT = 587\n"
+        'SMTP_USERNAME = "sender@gmail.com"\n'
+        'SMTP_PASSWORD = "abcd efgh ijkl mnop"\n'
+        'SMTP_FROM_EMAIL = "sender@gmail.com"\n'
+        "SMTP_USE_TLS = true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(st.secrets, "_file_paths", [str(secrets_file)])
+    monkeypatch.setattr(st.secrets, "_secrets", None)
+
+    assert get_secret("SMTP_HOST") == "smtp.gmail.com"
+    assert get_secret("CHURN_APP_BASE_URL") == "https://banking-churn.streamlit.app"
+    assert is_smtp_configured() is True
+
+    captured: dict[str, object] = {}
+
+    class _MockSMTP:
+        def __init__(self, host: str, port: int, timeout: int = 15) -> None:
+            captured["host"] = host
+            captured["port"] = port
+            captured["timeout"] = timeout
+            captured["ehlo_count"] = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def ehlo(self):
+            captured["ehlo_count"] = int(captured.get("ehlo_count", 0)) + 1
+
+        def starttls(self, *, context=None):
+            captured["starttls_context"] = context
+
+        def login(self, user: str, pw: str):
+            captured["login"] = (user, pw)
+
+        def send_message(self, msg):
+            captured["msg"] = msg
+
+    monkeypatch.setattr(smtplib, "SMTP", _MockSMTP)
+    send_password_reset_email("recipient@bank.eu", "RAW_RESET_TOKEN_XYZ")
+
+    assert captured["host"] == "smtp.gmail.com"
+    assert captured["port"] == 587
+    assert captured["ehlo_count"] == 2
+    assert isinstance(captured["starttls_context"], ssl.SSLContext)
+    # 16-char Gmail App Password has spaces stripped cleanly before AUTH LOGIN.
+    assert captured["login"] == ("sender@gmail.com", "abcdefghijklmnop")
+    sent_msg = captured["msg"]
+    assert sent_msg["From"] == "sender@gmail.com"
+    assert sent_msg["To"] == "recipient@bank.eu"
+    body = sent_msg.get_content()
+    assert "https://banking-churn.streamlit.app/?reset_token=RAW_RESET_TOKEN_XYZ" in body
+
+    # Verify failed SMTP login redacts App Password & raw reset token in delivery_error.
+    class _FailingSMTP(_MockSMTP):
+        def login(self, user: str, pw: str):
+            raise RuntimeError(f"AUTH failed for pw={pw} token=SECRET")
+
+    monkeypatch.setattr(smtplib, "SMTP", _FailingSMTP)
+    create_user_account(
+        full_name="SMTP Fail User",
+        email="smtpfail@bank.eu",
+        password="StrongSmtp!2026",
+        confirm_password="StrongSmtp!2026",
+    )
+    res = request_password_reset("smtpfail@bank.eu")
+    assert res["email_dispatched"] is False
+    assert res["delivery_error"] is not None
+    assert "abcdefghijklmnop" not in res["delivery_error"]
+    assert "abcd efgh ijkl mnop" not in res["delivery_error"]

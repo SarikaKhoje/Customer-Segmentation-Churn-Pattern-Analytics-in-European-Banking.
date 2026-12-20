@@ -13,3 +13,4 @@ headless = true
 [client]
 toolbarMode = "minimal"
 showErrorDetails = false
+

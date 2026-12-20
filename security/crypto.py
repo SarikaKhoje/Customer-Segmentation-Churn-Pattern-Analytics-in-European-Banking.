@@ -46,8 +46,14 @@ def get_secret(name: str, default: str = "") -> str:
         import streamlit as st
 
         secrets_paths = getattr(st.secrets, "_file_paths", ())
-        if any(Path(p).is_file() for p in secrets_paths) and name in st.secrets:
-            return str(st.secrets[name]).strip().strip('"').strip("'")
+        if any(Path(p).is_file() for p in secrets_paths):
+            if name in st.secrets:
+                return str(st.secrets[name]).strip().strip('"').strip("'")
+            smtp_section = st.secrets.get("smtp")
+            if isinstance(smtp_section, dict) or hasattr(smtp_section, "get"):
+                nested = smtp_section.get(name) or smtp_section.get(name.lower())
+                if nested is not None:
+                    return str(nested).strip().strip('"').strip("'")
     except Exception:
         pass
     return default

@@ -62,13 +62,13 @@ def test_unauthenticated_and_forged_session_state_blocked() -> None:
     assert len(at.sidebar.radio) == 0
     assert any("Invalid email or password." in e.value for e in at.error)
 
-    # Forgot Password flow switches cleanly and returns to Log In.
+    # Forgot Password flow switches cleanly and shows clear unconfigured SMTP warning (no fake success).
     at.button(key="goto_forgot_pw_btn").click().run()
     forgot_markup = "\n".join(el.value for el in at.markdown)
     assert "Forgot password" in forgot_markup
     at.text_input(key="forgot_email").set_value("user1@bank.eu")
     at.button[0].click().run()
-    assert any("password reset instructions" in s.value.lower() for s in at.success)
+    assert any("smtp email delivery is not configured" in w.value.lower() for w in at.warning)
     at.button(key="forgot_back_login_btn").click().run()
     assert set(at.radio[0].options) == {"Sign Up", "Log In"}
 
@@ -80,7 +80,11 @@ def test_unauthenticated_and_forged_session_state_blocked() -> None:
     assert any("expired or is invalid" in w.value for w in at.warning)
 
 
-def test_create_account_and_empty_dataset_onboarding_ui() -> None:
+def test_create_account_and_empty_dataset_onboarding_ui(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dashboard import persistence
+
     at = AppTest.from_file("app.py", default_timeout=25).run()
     at.radio[0].set_value("Sign Up").run()
     assert not at.exception
@@ -95,18 +99,27 @@ def test_create_account_and_empty_dataset_onboarding_ui() -> None:
     at.text_input(key="reg_password").set_value("StrongEval!2026")
     at.text_input(key="reg_confirm_password").set_value("StrongEval!2026")
     at.button[0].click().run()
-    assert any("Account created successfully" in s.value for s in at.success)
 
-    # New user starts with clean empty dataset state and persists across rerun.
-    at_logged = _login_as("evaluator@bank.eu", "StrongEval!2026")
-    assert any("do not have an active dataset yet" in i.value for i in at_logged.info)
-    at_logged.run()
-    assert any("do not have an active dataset yet" in i.value for i in at_logged.info)
+    # Auto-login immediately opens Overview dashboard without requiring a second manual login.
+    assert not at.exception
+    assert len(at.sidebar.radio) == 1
+    assert at.sidebar.radio[0].value == "Overview"
+    assert any("Account created successfully" in s.value for s in at.success)
+    assert any("do not have an active dataset yet" in i.value for i in at.info)
+
+    # Refresh after registration preserves authenticated session on Overview.
+    token = str(at.session_state["auth_token"])
+    monkeypatch.setattr(persistence, "read_browser_session_cookie", lambda: token)
+    at_refreshed = AppTest.from_file("app.py", default_timeout=25)
+    at_refreshed.query_params["page"] = "Overview"
+    at_refreshed.run()
+    assert len(at_refreshed.sidebar.radio) == 1
+    assert at_refreshed.sidebar.radio[0].value == "Overview"
 
     # Explicit import sample CTA populates the user's private workspace cleanly.
-    next(b for b in at_logged.button if b.key == "import_sample_ws_btn").click().run()
-    assert not at_logged.exception
-    assert set(at_logged.sidebar.radio[0].options) == set(ALL_COMMON_PAGES)
+    next(b for b in at_refreshed.button if b.key == "import_sample_ws_btn").click().run()
+    assert not at_refreshed.exception
+    assert set(at_refreshed.sidebar.radio[0].options) == set(ALL_COMMON_PAGES)
 
 
 def test_all_eight_pages_render_for_user_without_api_key_controls_or_secret_leaks(
