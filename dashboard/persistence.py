@@ -53,7 +53,7 @@ def emit_browser_cookie_script(token: str | None, max_age_seconds: int = 0) -> N
         const name = {encoded_name};
         const value = {encoded_val};
         const ttl = {ttl};
-        function applyCookie(doc, proto) {{
+        function applyCookie(doc, proto, isCrossOrigin) {{
             const isHttps = proto === "https:";
             if (!value || ttl <= 0) {{
                 if (isHttps) {{
@@ -66,28 +66,41 @@ def emit_browser_cookie_script(token: str | None, max_age_seconds: int = 0) -> N
             }}
             const encoded = name + "=" + encodeURIComponent(value) + "; Path=/; Max-Age=" + ttl;
             if (isHttps) {{
-                doc.cookie = encoded + "; SameSite=None; Secure; Partitioned";
-                if (!doc.cookie.includes(name + "=")) {{
-                    doc.cookie = encoded + "; SameSite=None; Secure";
-                }}
-                if (!doc.cookie.includes(name + "=")) {{
+                if (isCrossOrigin) {{
+                    doc.cookie = encoded + "; SameSite=None; Secure; Partitioned";
+                    if (!doc.cookie.includes(name + "=")) {{
+                        doc.cookie = encoded + "; SameSite=None; Secure";
+                    }}
+                    if (!doc.cookie.includes(name + "=")) {{
+                        doc.cookie = encoded + "; SameSite=Lax; Secure";
+                    }}
+                }} else {{
                     doc.cookie = encoded + "; SameSite=Lax; Secure";
+                    if (!doc.cookie.includes(name + "=")) {{
+                        doc.cookie = encoded + "; SameSite=None; Secure";
+                    }}
                 }}
             }} else {{
                 doc.cookie = encoded + "; SameSite=Lax";
             }}
         }}
         try {{
-            const targetDoc = (window.parent && window.parent.document)
-                ? window.parent.document
-                : document;
-            const proto = (window.parent && window.parent.location)
-                ? window.parent.location.protocol
-                : window.location.protocol;
-            applyCookie(targetDoc, proto);
+            const targetWin = (window.parent && window.parent.document) ? window.parent : window;
+            const targetDoc = targetWin.document;
+            const proto = targetWin.location ? targetWin.location.protocol : window.location.protocol;
+            let isCrossOrigin = false;
+            try {{
+                isCrossOrigin = Boolean(
+                    window.top && window.top.location && targetWin.location
+                    && window.top.location.origin !== targetWin.location.origin
+                );
+            }} catch (_) {{
+                isCrossOrigin = true;
+            }}
+            applyCookie(targetDoc, proto, isCrossOrigin);
         }} catch (e) {{
             try {{
-                applyCookie(document, window.location.protocol);
+                applyCookie(document, window.location.protocol, true);
             }} catch (_) {{}}
         }}
     }})();

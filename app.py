@@ -208,8 +208,7 @@ def main() -> None:
     inject_sidebar_css()
     if sync_needed:
         remaining_ttl = max(60, int(active_session.expires_at - time.time()))
-        with st.sidebar:
-            emit_browser_cookie_script(active_session.token, remaining_ttl)
+        emit_browser_cookie_script(active_session.token, remaining_ttl)
 
     with st.sidebar:
         render_brand_header()

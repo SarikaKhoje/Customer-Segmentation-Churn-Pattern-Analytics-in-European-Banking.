@@ -74,10 +74,10 @@ def inject_auth_css() -> None:
         [data-testid="stAppViewBlockContainer"] {
             max-width: 440px !important;
             margin: 0 auto !important;
-            padding-top: clamp(1.6rem, 5.5vh, 4rem) !important;
+            padding-top: clamp(0.95rem, 3.2vh, 2.6rem) !important;
             padding-left: 1rem !important;
             padding-right: 1rem !important;
-            padding-bottom: 2.5rem !important;
+            padding-bottom: 2rem !important;
         }
         /* Institutional Brand Header above Card */
         .auth-hero-brand {
@@ -85,7 +85,7 @@ def inject_auth_css() -> None:
             flex-direction: column;
             align-items: center;
             text-align: center;
-            margin-bottom: 1.2rem;
+            margin-bottom: 0.9rem;
         }
         .auth-hero-badge {
             width: 46px;
@@ -207,7 +207,19 @@ def inject_auth_css() -> None:
             background-color: #162036 !important;
             border: 1px solid rgba(148, 163, 184, 0.24) !important;
             border-radius: 10px !important;
+            overflow: hidden !important;
             transition: border-color 0.16s ease, box-shadow 0.16s ease !important;
+        }
+        [data-testid="stTextInput"] [data-baseweb="input"],
+        [data-testid="stTextInput"] [data-baseweb="base-input"],
+        [data-testid="stTextInput"] [data-baseweb="input"] > div,
+        [data-testid="stTextInput"] [data-baseweb="base-input"] > div {
+            background-color: #162036 !important;
+            color: #FFFFFF !important;
+        }
+        [data-testid="stTextInput"] [data-baseweb="base-input"] {
+            border: none !important;
+            box-shadow: none !important;
         }
         [data-testid="stTextInput"] > div > div:focus-within {
             border-color: #55D6A0 !important;
@@ -224,11 +236,13 @@ def inject_auth_css() -> None:
         }
         [data-testid="stTextInput"] button {
             color: #94A3B8 !important;
-            background: transparent !important;
+            background-color: #162036 !important;
             border: none !important;
+            box-shadow: none !important;
         }
         [data-testid="stTextInput"] button:hover {
             color: #FFFFFF !important;
+            background-color: rgba(49, 92, 155, 0.35) !important;
         }
         /* Primary Mint Green Action Button (#55D6A0) */
         [data-testid="stFormSubmitButton"] button {
