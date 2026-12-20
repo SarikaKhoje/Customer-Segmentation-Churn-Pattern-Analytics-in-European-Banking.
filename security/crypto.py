@@ -46,7 +46,8 @@ def get_secret(name: str, default: str = "") -> str:
         import streamlit as st
 
         secrets_paths = getattr(st.secrets, "_file_paths", ())
-        if any(Path(p).is_file() for p in secrets_paths):
+        has_loaded_secrets = getattr(st.secrets, "_secrets", None) is not None
+        if has_loaded_secrets or any(Path(p).is_file() for p in secrets_paths):
             if name in st.secrets:
                 return str(st.secrets[name]).strip().strip('"').strip("'")
             smtp_section = st.secrets.get("smtp")

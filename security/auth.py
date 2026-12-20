@@ -375,9 +375,8 @@ def send_password_reset_email(
     msg.set_content(
         "Hello,\n\n"
         "A password reset was requested for your European Banking Churn Analytics account.\n\n"
-        f"Reset Link: {reset_link}\n"
-        f"Or enter this single-use reset code on the Reset Password screen:\n{reset_token}\n\n"
-        f"This token expires in {ttl_minutes} minute(s) and can only be used once.\n"
+        f"Reset Link: {reset_link}\n\n"
+        f"This link expires in {ttl_minutes} minute(s) and can only be used once.\n"
         "If you did not request this reset, you can safely ignore this email.\n"
     )
 
@@ -487,6 +486,32 @@ def request_password_reset(
     }
 
 
+def validate_password_reset_token(
+    raw_token: str | None,
+    *,
+    db_path: str | Path | None = None,
+) -> bool:
+    """Return True iff raw_token maps to an active, unexpired, unused reset token."""
+    cleaned_token = (raw_token or "").strip()
+    if not cleaned_token:
+        return False
+    token_hash = _hash_reset_token(cleaned_token)
+    now_ts = time.time()
+    with db_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT t.expires_at, t.used_at, u.is_active
+            FROM password_reset_tokens t
+            JOIN users u ON u.user_id = t.user_id
+            WHERE t.token_hash = ?
+            """,
+            (token_hash,),
+        ).fetchone()
+    if row is None or row["used_at"] is not None or int(row["is_active"]) != 1:
+        return False
+    return float(row["expires_at"]) > now_ts
+
+
 def reset_password_with_token(
     *,
     raw_token: str,
@@ -500,13 +525,16 @@ def reset_password_with_token(
     """
     cleaned_token = (raw_token or "").strip()
     if not cleaned_token:
-        raise ValueError("Reset token is required.")
+        raise ValueError("Invalid, already-used, or expired password reset token.")
     if new_password != confirm_password:
         raise ValueError("New Password and Confirm Password do not match.")
     new_hash = hash_password(new_password)
     token_hash = _hash_reset_token(cleaned_token)
     now_ts = time.time()
     now_iso = datetime.now(timezone.utc).isoformat()
+    generic_token_err = (
+        "Invalid, already-used, or expired password reset token. Please request a new reset link."
+    )
 
     with db_connection(db_path, write_transaction=True) as conn:
         tok_row = conn.execute(
@@ -518,13 +546,13 @@ def reset_password_with_token(
             (token_hash,),
         ).fetchone()
         if tok_row is None or tok_row["used_at"] is not None:
-            raise ValueError("Invalid or already-used password reset token.")
+            raise ValueError(generic_token_err)
         if float(tok_row["expires_at"]) <= now_ts:
             conn.execute(
                 "UPDATE password_reset_tokens SET used_at = ? WHERE token_id = ?",
                 (now_iso, tok_row["token_id"]),
             )
-            raise ValueError("This password reset token has expired. Please request a new one.")
+            raise ValueError(generic_token_err)
 
         user_id = str(tok_row["user_id"])
         conn.execute(

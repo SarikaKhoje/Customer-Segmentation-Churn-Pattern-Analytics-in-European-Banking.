@@ -183,6 +183,11 @@ def main() -> None:
     """Entry point for the multi-user European Banking Churn Analytics platform."""
     bootstrap_users_from_env()
 
+    has_reset_token_qp = bool(str(st.query_params.get("reset_token") or "").strip())
+    if has_reset_token_qp:
+        render_auth_screens(on_login_clear=_clear_transient_session_state)
+        st.stop()
+
     cookie_token = read_browser_session_cookie()
     session_token = st.session_state.get("auth_token")
     bridge_token: str | None = None

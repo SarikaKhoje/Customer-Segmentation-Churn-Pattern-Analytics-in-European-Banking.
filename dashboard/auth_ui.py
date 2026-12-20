@@ -24,10 +24,19 @@ from security.auth import (
     request_password_reset,
     reset_password_with_token,
     validate_email_address,
+    validate_password_reset_token,
 )
 from security.authz import ROLE_USER
+from security.crypto import get_secret
 
-AUTH_SESSION_STATE_KEYS: tuple[str, ...] = ("auth_subview", "auth_mode_toggle")
+AUTH_SESSION_STATE_KEYS: tuple[str, ...] = (
+    "auth_subview",
+    "auth_mode_toggle",
+    "_pending_reset_token",
+    "_clear_reset_token_qp",
+    "reset_new_password",
+    "reset_confirm_password",
+)
 
 
 def _anonymized_email_actor(email: str) -> str:
@@ -304,15 +313,27 @@ def _render_card_heading(title: str, subtitle: str) -> None:
 
 
 def _detect_deployed_base_url() -> str | None:
-    """Infer deployed https:// base URL from request headers when configured URL is unset."""
+    """Infer deployed https:// base URL cleanly, preferring configured secrets over headers."""
+    configured = get_secret("CHURN_APP_BASE_URL") or get_secret("APP_BASE_URL")
+    if configured:
+        return configured.rstrip("/")
     try:
         headers = st.context.headers
-        origin = str(headers.get("Origin") or "").strip()
-        if origin.startswith("https://") and "localhost" not in origin and "127.0.0.1" not in origin:
-            return origin.rstrip("/")
         host = str(headers.get("X-Forwarded-Host") or headers.get("Host") or "").strip()
-        if host and not host.startswith(("localhost", "127.0.0.1", "[::1]")):
+        if (
+            host
+            and not host.startswith(("localhost", "127.0.0.1", "[::1]"))
+            and not host.endswith("share.streamlit.io")
+        ):
             return f"https://{host}"
+        origin = str(headers.get("Origin") or "").strip()
+        if (
+            origin.startswith("https://")
+            and "localhost" not in origin
+            and "127.0.0.1" not in origin
+            and "share.streamlit.io" not in origin
+        ):
+            return origin.rstrip("/")
     except Exception:
         pass
     return None
@@ -500,56 +521,71 @@ def _render_forgot_password_form() -> None:
             st.error(str(exc))
             clean_email = ""
         if clean_email:
-            res = request_password_reset(clean_email, app_base_url=_detect_deployed_base_url())
-            delivery_failed = bool(res.get("delivery_error"))
-            log_audit_event(
-                user_id=_anonymized_email_actor(clean_email),
-                role="anonymous",
-                action="auth.password_reset_request",
-                resource="password_reset",
-                outcome="failure" if (delivery_failed or res.get("rate_limited")) else "success",
-                correlation_id=corr_id,
-            )
-            if res.get("rate_limited"):
-                st.warning(res["message"])
-            elif not is_smtp_configured():
+            if not is_smtp_configured():
+                log_audit_event(
+                    user_id=_anonymized_email_actor(clean_email),
+                    role="anonymous",
+                    action="auth.password_reset_request",
+                    resource="password_reset",
+                    outcome="failure",
+                    correlation_id=corr_id,
+                    details={"reason": "smtp_not_configured"},
+                )
                 st.warning(
                     "SMTP email delivery is not configured on this server. "
-                    "Set `CHURN_SMTP_HOST` and `CHURN_SMTP_FROM` (or `SMTP_HOST` and `SMTP_FROM_EMAIL`) "
-                    "in `.env` or Streamlit Secrets to send reset emails."
-                )
-            elif delivery_failed:
-                st.error(
-                    "Unable to deliver the password reset email right now. "
-                    "Please check server SMTP configuration or try again later."
+                    "Set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and "
+                    "`SMTP_FROM_EMAIL` in Streamlit Secrets or `.env`."
                 )
             else:
-                st.success(res["message"])
+                res = request_password_reset(clean_email, app_base_url=_detect_deployed_base_url())
+                delivery_failed = bool(res.get("delivery_error"))
+                log_audit_event(
+                    user_id=_anonymized_email_actor(clean_email),
+                    role="anonymous",
+                    action="auth.password_reset_request",
+                    resource="password_reset",
+                    outcome="failure" if (delivery_failed or res.get("rate_limited")) else "success",
+                    correlation_id=corr_id,
+                )
+                if res.get("rate_limited"):
+                    st.warning(res["message"])
+                else:
+                    # Always display generic confirmation message regardless of registration/delivery.
+                    st.success(res["message"])
 
-    col_back, col_token = st.columns(2)
-    with col_back:
-        if st.button("← Back to Log In", key="forgot_back_login_btn"):
-            st.session_state["auth_subview"] = None
-            st.rerun()
-    with col_token:
-        if st.button("Have a reset token?", key="goto_reset_token_btn"):
-            st.session_state["auth_subview"] = "reset"
-            st.rerun()
+    if st.button("← Back to Log In", key="forgot_back_login_btn"):
+        st.session_state["auth_subview"] = None
+        st.rerun()
 
 
 def _render_reset_password_form(query_token: str) -> None:
-    """Render single-use token Reset Password form and redirect to Login on success."""
+    """Validate emailed reset token server-side, update password, and redirect to Log In."""
     _render_card_heading(
         "Set a new password",
-        "Enter your reset token and choose a new password for your account.",
+        "Choose a strong new password for your European Banking Analytics account.",
     )
+    active_token = (query_token or "").strip() or str(
+        st.session_state.get("_pending_reset_token") or ""
+    ).strip()
+
+    if not validate_password_reset_token(active_token):
+        st.session_state.pop("_pending_reset_token", None)
+        st.error("This password reset link is invalid or has expired. Please request a new one.")
+        col_req, col_back = st.columns(2)
+        with col_req:
+            if st.button("Request New Link", key="invalid_reset_req_btn"):
+                st.session_state["_clear_reset_token_qp"] = True
+                st.session_state["auth_subview"] = "forgot"
+                st.rerun()
+        with col_back:
+            if st.button("← Back to Log In", key="reset_back_login_btn"):
+                st.session_state["_clear_reset_token_qp"] = True
+                st.session_state["auth_subview"] = None
+                st.rerun()
+        return
+
+    st.session_state["_pending_reset_token"] = active_token
     with st.form("reset_password_form", clear_on_submit=False):
-        reset_token_val = st.text_input(
-            "Reset Token",
-            value=query_token,
-            placeholder="Paste your reset token",
-            key="reset_token_input",
-        )
         new_pw = st.text_input(
             "New Password",
             type="password",
@@ -568,7 +604,7 @@ def _render_reset_password_form(query_token: str) -> None:
         corr_id = new_correlation_id()
         try:
             updated_uid = reset_password_with_token(
-                raw_token=reset_token_val,
+                raw_token=active_token,
                 new_password=new_pw,
                 confirm_password=confirm_pw,
             )
@@ -580,15 +616,18 @@ def _render_reset_password_form(query_token: str) -> None:
                 outcome="success",
                 correlation_id=corr_id,
             )
-            if "reset_token" in st.query_params:
-                del st.query_params["reset_token"]
-            for key in ("reset_token_input", "reset_new_password", "reset_confirm_password"):
+            for key in (
+                "_pending_reset_token",
+                "reset_token_input",
+                "reset_new_password",
+                "reset_confirm_password",
+            ):
                 st.session_state.pop(key, None)
+            st.session_state["_clear_reset_token_qp"] = True
             st.session_state["auth_subview"] = None
             st.session_state["auth_mode_toggle"] = "Log In"
             st.session_state["auth_reset_success_msg"] = (
-                "Password updated successfully and active sessions invalidated. "
-                "Please log in with your new password."
+                "Your password has been reset successfully. Please log in with your new password."
             )
             st.rerun()
         except ValueError as exc:
@@ -604,6 +643,8 @@ def _render_reset_password_form(query_token: str) -> None:
             st.error(str(exc))
 
     if st.button("← Back to Log In", key="reset_back_login_btn"):
+        st.session_state.pop("_pending_reset_token", None)
+        st.session_state["_clear_reset_token_qp"] = True
         st.session_state["auth_subview"] = None
         st.rerun()
 
@@ -635,6 +676,8 @@ def render_auth_screens(on_login_clear: Callable[[], None] | None = None) -> Non
     ).strip()
     st.markdown(brand_html, unsafe_allow_html=True)
 
+    if st.session_state.pop("_clear_reset_token_qp", False) and "reset_token" in st.query_params:
+        del st.query_params["reset_token"]
     query_token = str(st.query_params.get("reset_token") or "").strip()
     subview = st.session_state.get("auth_subview")
     if query_token and subview is None:

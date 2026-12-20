@@ -336,7 +336,7 @@ def test_reset_rate_limit_standard_smtp_env_https_and_ui_reset_redirect(
     # Redirects back to Login (not auto-logged-in!) with clear confirmation.
     assert len(at_reset.sidebar.radio) == 0
     assert "reset_token" not in at_reset.query_params
-    assert any("Password updated successfully" in s.value for s in at_reset.success)
+    assert any("Your password has been reset successfully" in s.value for s in at_reset.success)
 
     # New password works for Login.
     at_reset.text_input(key="login_email").set_value("ratelimit@bank.eu")
@@ -451,3 +451,106 @@ def test_smtp_reads_secrets_toml_uses_starttls_and_redacts_gmail_app_password(
     assert res["delivery_error"] is not None
     assert "abcdefghijklmnop" not in res["delivery_error"]
     assert "abcd efgh ijkl mnop" not in res["delivery_error"]
+
+
+def test_complete_forgot_reset_ui_security_flow(monkeypatch: pytest.MonkeyPatch) -> None:
+    from streamlit.testing.v1 import AppTest
+    from security.auth import clear_reset_rate_limits, validate_password_reset_token
+
+    monkeypatch.setenv("SMTP_HOST", "smtp.gmail.com")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "noreply@bank.eu")
+    monkeypatch.setenv("SMTP_USERNAME", "noreply@bank.eu")
+    monkeypatch.setenv("SMTP_PASSWORD", "abcd efgh ijkl mnop")
+    clear_reset_rate_limits()
+
+    user = create_user_account(
+        full_name="Flow Tester",
+        email="flow_reset@bank.eu",
+        password="OldPassword!2026",
+        confirm_password="OldPassword!2026",
+    )
+
+    sent_links_tokens: list[str] = []
+
+    def _capture_email(to_addr: str, raw_tok: str) -> None:
+        sent_links_tokens.append(raw_tok)
+
+    monkeypatch.setattr(
+        "security.auth.send_password_reset_email",
+        lambda to, tok, **_: _capture_email(to, tok),
+    )
+
+    # 1. Forgot Password sends reset email and never shows raw token in UI.
+    at_forgot = AppTest.from_file("app.py", default_timeout=25).run()
+    at_forgot.button(key="goto_forgot_pw_btn").click().run()
+    at_forgot.text_input(key="forgot_email").set_value("flow_reset@bank.eu")
+    at_forgot.button[0].click().run()
+    assert not at_forgot.exception
+    assert len(sent_links_tokens) == 1
+    raw_token = sent_links_tokens[0]
+    assert validate_password_reset_token(raw_token) is True
+    ui_text = "\n".join(
+        [s.value for s in at_forgot.success]
+        + [m.value for m in at_forgot.markdown]
+        + [t.value for t in at_forgot.text_input]
+    )
+    assert raw_token not in ui_text
+    assert any("instructions have been sent" in s.value for s in at_forgot.success)
+
+    # 2. Opening valid reset link shows New/Confirm Password fields (and never shows raw token in UI).
+    at_reset = AppTest.from_file("app.py", default_timeout=25)
+    at_reset.query_params["reset_token"] = raw_token
+    at_reset.run()
+    assert not at_reset.exception
+    assert "reset_token_input" not in [t.key for t in at_reset.text_input]
+    assert all(raw_token not in str(t.value) for t in at_reset.text_input)
+
+    # 3. Password mismatch is rejected cleanly.
+    at_reset.text_input(key="reset_new_password").set_value("NewStrong!2026")
+    at_reset.text_input(key="reset_confirm_password").set_value("Mismatch!2026")
+    at_reset.button[0].click().run()
+    assert any("do not match" in e.value for e in at_reset.error)
+
+    # 4. Matching strong password resets password, clears URL token, and redirects to Login.
+    at_reset.text_input(key="reset_new_password").set_value("NewStrong!2026")
+    at_reset.text_input(key="reset_confirm_password").set_value("NewStrong!2026")
+    at_reset.button[0].click().run()
+    assert not at_reset.exception
+    assert len(at_reset.sidebar.radio) == 0
+    assert "reset_token" not in at_reset.query_params
+    assert "_pending_reset_token" not in at_reset.session_state
+    assert any("Your password has been reset successfully" in s.value for s in at_reset.success)
+
+    # 5. Old password fails; new password logs in cleanly.
+    mgr = SessionManager()
+    assert mgr.authenticate(user["email"], "OldPassword!2026") is None
+    at_reset.text_input(key="login_email").set_value("flow_reset@bank.eu")
+    at_reset.text_input(key="login_password").set_value("OldPassword!2026")
+    at_reset.button[0].click().run()
+    assert any("Invalid email or password" in e.value for e in at_reset.error)
+
+    at_reset.text_input(key="login_email").set_value("flow_reset@bank.eu")
+    at_reset.text_input(key="login_password").set_value("NewStrong!2026")
+    at_reset.button[0].click().run()
+    assert len(at_reset.sidebar.radio) == 1
+
+    # 6. Reusing used reset link fails before showing password inputs.
+    assert validate_password_reset_token(raw_token) is False
+    at_reuse = AppTest.from_file("app.py", default_timeout=25)
+    at_reuse.query_params["reset_token"] = raw_token
+    at_reuse.run()
+    assert "reset_new_password" not in [t.key for t in at_reuse.text_input]
+    assert any("invalid or has expired" in e.value.lower() for e in at_reuse.error)
+
+    # 7. Expired reset link fails before showing password inputs.
+    monkeypatch.setenv("CHURN_RESET_TOKEN_TTL_SECONDS", "1")
+    sent_links_tokens.clear()
+    request_password_reset("flow_reset@bank.eu")
+    exp_tok = sent_links_tokens[0]
+    time.sleep(1.15)
+    assert validate_password_reset_token(exp_tok) is False
+    at_exp = AppTest.from_file("app.py", default_timeout=25)
+    at_exp.query_params["reset_token"] = exp_tok
+    at_exp.run()
+    assert "reset_new_password" not in [t.key for t in at_exp.text_input]
+    assert any("invalid or has expired" in e.value.lower() for e in at_exp.error)
