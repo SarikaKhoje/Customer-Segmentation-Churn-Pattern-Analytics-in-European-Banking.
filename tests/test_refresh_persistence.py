@@ -251,3 +251,89 @@ def test_refresh_after_logout_and_after_session_expiration_redirect_to_login(
     )
     assert len(after_expiry_refresh.sidebar.radio) == 0
     assert any("expired or is invalid" in w.value for w in after_expiry_refresh.warning)
+    # Expired session preserves valid ?page= for post-login restoration.
+    assert _qp_str(after_expiry_refresh, "page") == "Financial Analysis"
+
+
+def test_direct_url_before_login_invalid_page_and_empty_dataset_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = create_user_account(
+        full_name="Direct Link User",
+        email="direct_link@bank.eu",
+        password="StrongDirect!2026",
+        confirm_password="StrongDirect!2026",
+    )
+
+    # Direct open of ?page=Engagement+Analysis before login preserves target page after Log In.
+    at = AppTest.from_file("app.py", default_timeout=25)
+    at.query_params["page"] = "Engagement Analysis"
+    at.run()
+    at.text_input(key="login_email").set_value("direct_link@bank.eu")
+    at.text_input(key="login_password").set_value("StrongDirect!2026")
+    at.button[0].click().run()
+    assert not at.exception
+    assert at.sidebar.radio[0].value == "Engagement Analysis"
+    assert at.session_state["current_page"] == "Engagement Analysis"
+    assert _qp_str(at, "page") == "Engagement Analysis"
+    # Even before uploading a dataset, main UI reflects the selected page header.
+    assert any(h.value == "Engagement Analysis" for h in at.header)
+
+    # Slug/case-insensitive direct URL restores Geographic Analysis cleanly.
+    token = str(at.session_state["auth_token"])
+    slug_refreshed = _simulate_browser_refresh(
+        monkeypatch,
+        cookie_token=token,
+        query_params={"page": "geographic-analysis"},
+    )
+    assert slug_refreshed.sidebar.radio[0].value == "Geographic Analysis"
+    assert _qp_str(slug_refreshed, "page") == "Geographic Analysis"
+
+    # Invalid URL page and forged user_id fall back safely without trusting URL identity.
+    invalid_refreshed = _simulate_browser_refresh(
+        monkeypatch,
+        cookie_token=token,
+        query_params={"page": "AdminSecretPanel", "user_id": "forged_attacker_uid"},
+    )
+    assert invalid_refreshed.sidebar.radio[0].value == "Overview"
+    assert _qp_str(invalid_refreshed, "page") == "Overview"
+    assert "Direct Link User" in "\n".join(m.value for m in invalid_refreshed.sidebar.markdown)
+    assert user["user_id"] not in str(dict(invalid_refreshed.query_params))
+
+
+def test_direct_url_preserved_across_signup_and_chat_id_preserved_on_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    at = AppTest.from_file("app.py", default_timeout=25)
+    at.query_params["page"] = "AI Churn Analyst"
+    at.run()
+    at.radio[0].set_value("Sign Up").run()
+    at.text_input(key="reg_full_name").set_value("Signup Deep Link")
+    at.text_input(key="reg_email").set_value("signup_deeplink@bank.eu")
+    at.text_input(key="reg_password").set_value("StrongSignup!2026")
+    at.text_input(key="reg_confirm_password").set_value("StrongSignup!2026")
+    at.button[0].click().run()
+    assert not at.exception
+    assert at.sidebar.radio[0].value == "AI Churn Analyst"
+    assert _qp_str(at, "page") == "AI Churn Analyst"
+
+    # Load baseline dataset and create two conversations on AI Churn Analyst.
+    at.button(key="import_sample_ws_btn").click().run()
+    assert at.sidebar.radio[0].value == "AI Churn Analyst"
+    first_chat_id = str(at.session_state["chatbot_active_id"])
+    assert first_chat_id
+    at.button(key="new_conversation_btn").click().run()
+    second_chat_id = str(at.session_state["chatbot_active_id"])
+    assert second_chat_id and second_chat_id != first_chat_id
+
+    # Switch back to first conversation, refresh F5, and confirm first conversation stays selected.
+    at.sidebar.selectbox(key="chatbot_history_selector").set_value(first_chat_id).run()
+    token = str(at.session_state["auth_token"])
+    refreshed = _simulate_browser_refresh(
+        monkeypatch,
+        cookie_token=token,
+        query_params=dict(at.query_params),
+    )
+    assert refreshed.sidebar.radio[0].value == "AI Churn Analyst"
+    assert refreshed.session_state["chatbot_active_id"] == first_chat_id
+    assert _qp_str(refreshed, "chat") == first_chat_id

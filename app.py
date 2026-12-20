@@ -18,7 +18,9 @@ from dashboard.geography import render_geography_page
 from dashboard.overview import render_overview_page
 from dashboard.persistence import (
     clear_dashboard_query_params,
+    clear_filter_and_chat_query_params,
     emit_browser_cookie_script,
+    init_navigation_state,
     read_browser_session_cookie,
     resolve_navigation_page,
 )
@@ -75,8 +77,10 @@ DASHBOARD_PAGES = {
 _TRANSIENT_SESSION_KEYS: tuple[str, ...] = (
     "auth_token",
     "session_correlation_id",
+    "current_page",
     "nav_page_radio",
     "_last_qp_page",
+    "_nav_widget_changed",
     "_sync_auth_cookie",
     "last_processed_upload_sig",
     "auth_flash_welcome",
@@ -130,12 +134,17 @@ def _perform_logout(active_session: AuthenticatedSession | None = None) -> None:
     st.session_state["_clear_auth_cookie"] = True
 
 
-def _render_empty_dataset_state(active_session: AuthenticatedSession) -> None:
+def _render_empty_dataset_state(
+    active_session: AuthenticatedSession,
+    *,
+    selected_page: str = "Overview",
+) -> None:
     """Show clean onboarding workspace when the user has not uploaded a dataset yet."""
     st.title("European Banking Churn Analytics")
+    st.header(selected_page)
     st.info(
         f"Welcome, **{active_session.full_name}**. You do not have an active dataset yet. "
-        "Upload a CSV or Excel (`.xlsx`, `.xls`) file in the sidebar to begin analyzing your data."
+        f"Upload a CSV or Excel (`.xlsx`, `.xls`) file in the sidebar to view **{selected_page}**."
     )
     st.markdown(
         "**Required Columns:** `Year`, `CustomerId`, `Surname`, `CreditScore`, `Geography`, "
@@ -181,7 +190,10 @@ def main() -> None:
             _clear_transient_session_state()
         if had_stale_auth or just_logged_out:
             st.session_state["_clear_auth_cookie"] = True
-            clear_dashboard_query_params()
+            if just_logged_out:
+                clear_dashboard_query_params()
+            else:
+                clear_filter_and_chat_query_params()
             if not just_logged_out:
                 st.warning("Your session has expired or is invalid. Please sign in again.")
         render_auth_screens(on_login_clear=_clear_transient_session_state)
@@ -204,6 +216,9 @@ def main() -> None:
         if render_user_profile_card(active_session):
             _perform_logout(active_session)
             st.rerun()
+
+    allowed_pages = get_allowed_pages(active_session.role, list(DASHBOARD_PAGES.keys()))
+    init_navigation_state(allowed_pages)
 
     # 1. Persistent User-Isolated Dataset Upload & History
     with st.sidebar:
@@ -317,7 +332,6 @@ def main() -> None:
 
     with st.sidebar:
         render_sidebar_section_label("Analytics Navigation")
-    allowed_pages = get_allowed_pages(active_session.role, list(DASHBOARD_PAGES.keys()))
     selected_page = resolve_navigation_page(allowed_pages)
 
     try:
@@ -347,7 +361,7 @@ def main() -> None:
         )
 
     if processed_df is None or active_record is None:
-        _render_empty_dataset_state(active_session)
+        _render_empty_dataset_state(active_session, selected_page=selected_page)
     elif selected_page == "AI Churn Analyst":
         render_chatbot_page(
             processed_df,

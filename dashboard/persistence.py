@@ -26,6 +26,10 @@ NAV_AND_FILTER_QUERY_KEYS: tuple[str, ...] = (
     "chat",
 )
 
+FILTER_AND_CHAT_QUERY_KEYS: tuple[str, ...] = tuple(
+    key for key in NAV_AND_FILTER_QUERY_KEYS if key != "page"
+)
+
 
 def read_browser_session_cookie() -> str | None:
     """Read signed session token from initial browser HTTP cookies without trusting client claims."""
@@ -99,27 +103,93 @@ def clear_dashboard_query_params() -> None:
             del st.query_params[key]
 
 
+def clear_filter_and_chat_query_params() -> None:
+    """Clear dataset filter and chat params while keeping a valid ?page= deep link intact."""
+    for key in FILTER_AND_CHAT_QUERY_KEYS:
+        if key in st.query_params:
+            del st.query_params[key]
+
+
+def normalize_page_param(raw_page: str | None, allowed_pages: list[str]) -> str | None:
+    """Validate and normalize a URL ?page= value strictly against authorized allowed_pages."""
+    if not allowed_pages:
+        return None
+    cleaned = str(raw_page or "").strip()
+    if not cleaned:
+        return None
+    if cleaned in allowed_pages:
+        return cleaned
+    canonical_map = {
+        page.lower().replace("-", " ").replace("_", " "): page
+        for page in allowed_pages
+    }
+    normalized = " ".join(cleaned.lower().replace("-", " ").replace("_", " ").split())
+    return canonical_map.get(normalized)
+
+
+def _on_nav_radio_change() -> None:
+    """Flag explicit user sidebar radio selection before the next script execution."""
+    st.session_state["_nav_widget_changed"] = True
+
+
+def init_navigation_state(allowed_pages: list[str]) -> str:
+    """Synchronize URL ?page= and st.session_state['current_page'] as a single source of truth."""
+    if not allowed_pages:
+        return ""
+    raw_qp = str(st.query_params.get("page") or "").strip()
+    valid_qp_page = normalize_page_param(raw_qp, allowed_pages)
+    last_qp = st.session_state.get("_last_qp_page")
+    current_page = st.session_state.get("current_page")
+    widget_changed = bool(st.session_state.pop("_nav_widget_changed", False))
+
+    if not widget_changed and (
+        "nav_page_radio" in st.session_state
+        and current_page in allowed_pages
+        and st.session_state.get("nav_page_radio") != current_page
+        and valid_qp_page == last_qp
+    ):
+        widget_changed = True
+
+    if widget_changed:
+        candidate = st.session_state.get("nav_page_radio")
+        target_page = candidate if candidate in allowed_pages else allowed_pages[0]
+        if current_page in allowed_pages and target_page != current_page:
+            # Clear previous page's custom filter/chat params on explicit tab switch.
+            clear_filter_and_chat_query_params()
+    elif valid_qp_page is not None and valid_qp_page != last_qp:
+        target_page = valid_qp_page
+    elif current_page in allowed_pages:
+        target_page = str(current_page)
+    elif valid_qp_page is not None:
+        target_page = valid_qp_page
+    else:
+        target_page = allowed_pages[0]
+
+    st.session_state["current_page"] = target_page
+    st.session_state["_last_qp_page"] = target_page
+    if st.session_state.get("nav_page_radio") != target_page:
+        st.session_state["nav_page_radio"] = target_page
+    if str(st.query_params.get("page") or "") != target_page:
+        st.query_params["page"] = target_page
+    return target_page
+
+
 def resolve_navigation_page(allowed_pages: list[str]) -> str:
-    """Render sidebar page selector synced bidirectionally with ?page= and Back/Forward."""
-    qp_page = str(st.query_params.get("page") or "").strip()
-    valid_qp_page = qp_page if qp_page in allowed_pages else None
-
-    if "nav_page_radio" not in st.session_state:
-        st.session_state["nav_page_radio"] = valid_qp_page or allowed_pages[0]
-    elif valid_qp_page is not None and valid_qp_page != st.session_state.get("_last_qp_page"):
-        st.session_state["nav_page_radio"] = valid_qp_page
-
+    """Render sidebar page selector synced cleanly with the single current_page source of truth."""
+    init_navigation_state(allowed_pages)
     selected_page = st.sidebar.radio(
         "Analytics View",
         options=allowed_pages,
         key="nav_page_radio",
+        on_change=_on_nav_radio_change,
         label_visibility="collapsed",
     )
-
-    if str(st.query_params.get("page") or "") != selected_page:
-        st.query_params["page"] = selected_page
-    st.session_state["_last_qp_page"] = selected_page
-    return str(selected_page)
+    selected_str = str(selected_page) if selected_page in allowed_pages else allowed_pages[0]
+    st.session_state["current_page"] = selected_str
+    st.session_state["_last_qp_page"] = selected_str
+    if str(st.query_params.get("page") or "") != selected_str:
+        st.query_params["page"] = selected_str
+    return selected_str
 
 
 def init_select_from_query_param(state_key: str, param_name: str, options: list[str], default: str) -> None:
@@ -129,9 +199,13 @@ def init_select_from_query_param(state_key: str, param_name: str, options: list[
         st.session_state[state_key] = qp_val if qp_val in options else default
 
 
-def sync_param_value(param_name: str, value: Any) -> None:
-    """Persist a non-sensitive UI filter or dimension value into URL query params."""
+def sync_param_value(param_name: str, value: Any, *, default: Any = None) -> None:
+    """Persist non-default UI filter/dimension values in query params without history loops."""
     text = str(value)
+    if default is not None and text == str(default):
+        if param_name in st.query_params:
+            del st.query_params[param_name]
+        return
     if str(st.query_params.get(param_name) or "") != text:
         st.query_params[param_name] = text
 

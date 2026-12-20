@@ -9,7 +9,7 @@ import textwrap
 import streamlit as st
 
 from dashboard.persistence import (
-    clear_dashboard_query_params,
+    clear_filter_and_chat_query_params,
     emit_browser_cookie_script,
     read_browser_session_cookie,
 )
@@ -432,7 +432,7 @@ def _render_signup_form(on_login_clear: Callable[[], None] | None = None) -> Non
             if session is None:
                 st.error("Account created, but automatic sign-in failed. Please log in manually.")
                 return
-            clear_dashboard_query_params()
+            clear_filter_and_chat_query_params()
             _establish_authenticated_session(session, corr_id, on_login_clear=on_login_clear)
             st.session_state["auth_flash_welcome"] = (
                 "Account created successfully! Welcome to your European Banking Analytics workspace."

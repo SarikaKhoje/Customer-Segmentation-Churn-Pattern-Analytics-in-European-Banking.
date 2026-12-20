@@ -43,7 +43,7 @@ def render_segmentation_page(df: pd.DataFrame) -> None:
         options=dim_options,
         key="seg_dim_select",
     )
-    sync_param_value("seg_dim", selected_dim)
+    sync_param_value("seg_dim", selected_dim, default=dim_options[0])
     seg_df = all_segments[selected_dim]
 
     if not seg_df.empty:
@@ -139,7 +139,7 @@ def render_segmentation_page(df: pd.DataFrame) -> None:
             step=5,
             key="seg_min_cohort",
         )
-        sync_param_value("seg_min", min_cohort)
+        sync_param_value("seg_min", min_cohort, default=30)
     with s2:
         init_int_from_query_param("seg_top_n", "seg_top", min_val=5, max_val=20, default=10)
         top_n = st.slider(
@@ -149,7 +149,7 @@ def render_segmentation_page(df: pd.DataFrame) -> None:
             step=5,
             key="seg_top_n",
         )
-        sync_param_value("seg_top", top_n)
+        sync_param_value("seg_top", top_n, default=10)
 
     composite_df = get_top_risk_segments(df, top_n=top_n, min_customers=min_cohort)
     if composite_df.empty:

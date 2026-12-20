@@ -50,7 +50,7 @@ def render_financial_page(df: pd.DataFrame) -> None:
             "from compressing positive balance tiers."
         ),
     )
-    sync_param_value("fin_ez", "1" if exclude_zero else "0")
+    sync_param_value("fin_ez", "1" if exclude_zero else "0", default="1")
     bal_plot_df = df[df["Balance"] > 0] if exclude_zero else df
 
     c1, c2 = st.columns(2)

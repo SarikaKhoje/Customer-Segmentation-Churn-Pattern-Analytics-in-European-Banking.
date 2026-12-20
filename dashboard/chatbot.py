@@ -162,7 +162,7 @@ def render_chatbot_sidebar_history(*, user_id: str, dataset_id: str) -> None:
         "Saved Conversations",
         options=conv_ids,
         index=idx,
-        format_func=lambda cid: conv_map[cid].get("title") or "New Chat",
+        format_func=lambda cid: f"{conv_map[cid].get('title') or 'New Chat'} ({cid[:6]})",
         key="chatbot_history_selector",
     )
     if selected_id != active_id:
@@ -292,8 +292,9 @@ def render_chatbot_page(
     authorize_action(ROLE_USER, "use_ai_assistant")
     _inject_chatbot_css()
 
-    _, active_id = _ensure_active_conversation(user_id=user_id, dataset_id=dataset_id)
-    sync_param_value("chat", active_id)
+    convs, active_id = _ensure_active_conversation(user_id=user_id, dataset_id=dataset_id)
+    default_chat_id = convs[0]["conversation_id"] if convs else active_id
+    sync_param_value("chat", active_id, default=default_chat_id)
     messages = get_user_conversation_messages(user_id=user_id, conversation_id=active_id)
 
     pending_prompt = st.session_state.pop("chatbot_pending_prompt", None)
