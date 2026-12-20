@@ -337,3 +337,31 @@ def test_direct_url_preserved_across_signup_and_chat_id_preserved_on_refresh(
     assert refreshed.sidebar.radio[0].value == "AI Churn Analyst"
     assert refreshed.session_state["chatbot_active_id"] == first_chat_id
     assert _qp_str(refreshed, "chat") == first_chat_id
+
+
+def test_cloud_cookie_bridge_restores_session_when_http_headers_stripped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = create_user_account(
+        full_name="Cloud Bridge User",
+        email="cloud_bridge@bank.eu",
+        password="StrongCloud!2026",
+        confirm_password="StrongCloud!2026",
+    )
+    import_sample_dataset_for_user(user_id=user["user_id"])
+
+    at, token = _extract_auth_token_from_login("cloud_bridge@bank.eu", "StrongCloud!2026")
+    at.sidebar.radio[0].set_value("Customer Segmentation").run()
+    assert _qp_str(at, "page") == "Customer Segmentation"
+
+    # Simulate Streamlit Community Cloud stripping HTTP Cookie headers (st.context.cookies -> None)
+    # while the JS component bridge returns the browser cookie over WebSocket.
+    monkeypatch.setattr(persistence, "read_browser_session_cookie", lambda: None)
+    monkeypatch.setattr(persistence, "read_browser_cookie_via_bridge", lambda: token)
+    refreshed = AppTest.from_file("app.py", default_timeout=25)
+    refreshed.query_params["page"] = "Customer Segmentation"
+    refreshed.run()
+    assert not refreshed.exception
+    assert len(refreshed.sidebar.radio) == 1
+    assert refreshed.sidebar.radio[0].value == "Customer Segmentation"
+    assert refreshed.session_state["auth_token"] == token

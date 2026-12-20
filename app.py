@@ -21,6 +21,8 @@ from dashboard.persistence import (
     clear_filter_and_chat_query_params,
     emit_browser_cookie_script,
     init_navigation_state,
+    invoke_browser_cookie_bridge,
+    read_browser_cookie_via_bridge,
     read_browser_session_cookie,
     resolve_navigation_page,
 )
@@ -82,6 +84,7 @@ _TRANSIENT_SESSION_KEYS: tuple[str, ...] = (
     "_last_qp_page",
     "_nav_widget_changed",
     "_sync_auth_cookie",
+    "_bridge_cookie_synced",
     "last_processed_upload_sig",
     "auth_flash_welcome",
     "upload_flash_success",
@@ -178,13 +181,23 @@ def main() -> None:
     bootstrap_users_from_env()
 
     cookie_token = read_browser_session_cookie()
-    candidate_token = st.session_state.get("auth_token") or cookie_token
+    session_token = st.session_state.get("auth_token")
+    bridge_token: str | None = None
+    if (
+        not session_token
+        and not cookie_token
+        and not st.session_state.get("_clear_auth_cookie")
+        and not st.session_state.get("_just_logged_out")
+    ):
+        bridge_token = read_browser_cookie_via_bridge()
+
+    candidate_token = session_token or cookie_token or bridge_token
     active_session: AuthenticatedSession | None = DEFAULT_SESSION_MANAGER.validate_token(
         candidate_token
     )
     if active_session is None:
         had_auth_token = "auth_token" in st.session_state
-        had_stale_auth = had_auth_token or (cookie_token is not None)
+        had_stale_auth = had_auth_token or (cookie_token is not None) or (bridge_token is not None)
         just_logged_out = bool(st.session_state.pop("_just_logged_out", False))
         if any(key in st.session_state for key in _TRANSIENT_SESSION_KEYS):
             _clear_transient_session_state()
@@ -203,12 +216,20 @@ def main() -> None:
     st.session_state.setdefault("session_correlation_id", active_session.session_id[:12])
     sync_needed = bool(st.session_state.pop("_sync_auth_cookie", False)) or (
         cookie_token != active_session.token
+        and st.session_state.get("_bridge_cookie_synced") != active_session.token
     )
     inject_custom_css()
     inject_sidebar_css()
     if sync_needed:
         remaining_ttl = max(60, int(active_session.expires_at - time.time()))
         emit_browser_cookie_script(active_session.token, remaining_ttl)
+        invoke_browser_cookie_bridge(
+            "write",
+            token=active_session.token,
+            max_age_seconds=remaining_ttl,
+            key="ebca_cookie_bridge_write",
+        )
+        st.session_state["_bridge_cookie_synced"] = active_session.token
 
     with st.sidebar:
         render_brand_header()

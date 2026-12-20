@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import streamlit as st
 import streamlit.components.v1 as components
 
 AUTH_COOKIE_NAME = "ebca_auth_session"
+_COOKIE_BRIDGE_DIR = Path(__file__).resolve().parent / "cookie_bridge"
+_COOKIE_BRIDGE_COMPONENT = (
+    components.declare_component("ebca_cookie_bridge", path=str(_COOKIE_BRIDGE_DIR))
+    if _COOKIE_BRIDGE_DIR.is_dir()
+    else None
+)
 
 NAV_AND_FILTER_QUERY_KEYS: tuple[str, ...] = (
     "page",
@@ -40,6 +47,40 @@ def read_browser_session_cookie() -> str | None:
     except Exception:
         pass
     return None
+
+
+def invoke_browser_cookie_bridge(
+    action: str,
+    *,
+    token: str | None = None,
+    max_age_seconds: int = 0,
+    key: str = "ebca_cookie_bridge_widget",
+) -> str | None:
+    """Read, write, or clear the signed session cookie over Streamlit's component WebSocket."""
+    if _COOKIE_BRIDGE_COMPONENT is None:
+        return None
+    try:
+        result = _COOKIE_BRIDGE_COMPONENT(
+            action=action,
+            name=AUTH_COOKIE_NAME,
+            token=token or "",
+            max_age=max(0, int(max_age_seconds)) if token else 0,
+            key=key,
+            default=None,
+        )
+    except Exception:
+        return None
+    if isinstance(result, dict):
+        raw_tok = str(result.get("token") or "").strip()
+        return raw_tok or None
+    if isinstance(result, str) and result.strip():
+        return result.strip()
+    return None
+
+
+def read_browser_cookie_via_bridge() -> str | None:
+    """Read the signed session cookie via JS component bridge (works when Cloud strips headers)."""
+    return invoke_browser_cookie_bridge("read", key="ebca_cookie_bridge_read")
 
 
 def emit_browser_cookie_script(token: str | None, max_age_seconds: int = 0) -> None:

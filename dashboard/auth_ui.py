@@ -11,7 +11,7 @@ import streamlit as st
 from dashboard.persistence import (
     clear_filter_and_chat_query_params,
     emit_browser_cookie_script,
-    read_browser_session_cookie,
+    invoke_browser_cookie_bridge,
 )
 from dashboard.theme import STREAMLIT_CHROME_HIDE_CSS
 from security.audit import log_audit_event, new_correlation_id
@@ -667,5 +667,6 @@ def render_auth_screens(on_login_clear: Callable[[], None] | None = None) -> Non
         '</div>',
         unsafe_allow_html=True,
     )
-    if st.session_state.pop("_clear_auth_cookie", False) or read_browser_session_cookie():
+    if st.session_state.pop("_clear_auth_cookie", False):
         emit_browser_cookie_script(None, 0)
+        invoke_browser_cookie_bridge("clear", key="ebca_cookie_bridge_clear")

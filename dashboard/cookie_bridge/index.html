@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Session Bridge</title>
+</head>
+<body style="margin:0;padding:0;overflow:hidden;background:transparent;">
+<script>
+(function () {
+  var lastReported = undefined;
+
+  function postToStreamlit(type, payload) {
+    var msg = Object.assign({ isStreamlitMessage: true, type: type }, payload || {});
+    window.parent.postMessage(msg, "*");
+  }
+
+  function resolveTarget() {
+    try {
+      if (window.parent && window.parent.document) {
+        var proto = window.parent.location ? window.parent.location.protocol : window.location.protocol;
+        var crossOrigin = false;
+        try {
+          crossOrigin = Boolean(
+            window.top && window.top.location && window.parent.location &&
+            window.top.location.origin !== window.parent.location.origin
+          );
+        } catch (_) {
+          crossOrigin = true;
+        }
+        return { doc: window.parent.document, proto: proto, crossOrigin: crossOrigin };
+      }
+    } catch (_) {}
+    return { doc: document, proto: window.location.protocol, crossOrigin: true };
+  }
+
+  function readCookie(doc, name) {
+    try {
+      var raw = doc.cookie || "";
+      var parts = raw.split(";");
+      var prefix = name + "=";
+      for (var i = 0; i < parts.length; i++) {
+        var item = parts[i].trim();
+        if (item.indexOf(prefix) === 0) {
+          return decodeURIComponent(item.substring(prefix.length));
+        }
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function writeCookie(doc, proto, crossOrigin, name, value, ttl) {
+    var isHttps = proto === "https:";
+    var encoded = name + "=" + encodeURIComponent(value) + "; Path=/; Max-Age=" + ttl;
+    if (isHttps) {
+      if (crossOrigin) {
+        doc.cookie = encoded + "; SameSite=None; Secure; Partitioned";
+        if (!readCookie(doc, name)) {
+          doc.cookie = encoded + "; SameSite=None; Secure";
+        }
+        if (!readCookie(doc, name)) {
+          doc.cookie = encoded + "; SameSite=Lax; Secure";
+        }
+      } else {
+        doc.cookie = encoded + "; SameSite=Lax; Secure";
+        if (!readCookie(doc, name)) {
+          doc.cookie = encoded + "; SameSite=None; Secure";
+        }
+      }
+    } else {
+      doc.cookie = encoded + "; SameSite=Lax";
+    }
+  }
+
+  function clearCookie(doc, proto, name) {
+    if (proto === "https:") {
+      doc.cookie = name + "=; Path=/; Max-Age=0; SameSite=None; Secure; Partitioned";
+      doc.cookie = name + "=; Path=/; Max-Age=0; SameSite=None; Secure";
+      doc.cookie = name + "=; Path=/; Max-Age=0; SameSite=Lax; Secure";
+    }
+    doc.cookie = name + "=; Path=/; Max-Age=0; SameSite=Lax";
+  }
+
+  window.addEventListener("message", function (event) {
+    if (!event.data || event.data.type !== "streamlit:render") {
+      return;
+    }
+    var args = event.data.args || {};
+    var name = args.name || "ebca_auth_session";
+    var action = args.action || "read";
+    var target = resolveTarget();
+
+    if (action === "write") {
+      var token = args.token || "";
+      var ttl = Math.max(60, parseInt(args.max_age || "1800", 10) || 1800);
+      if (token) {
+        writeCookie(target.doc, target.proto, target.crossOrigin, name, token, ttl);
+        lastReported = token;
+      }
+    } else if (action === "clear") {
+      clearCookie(target.doc, target.proto, name);
+      lastReported = "";
+    } else if (action === "read") {
+      var found = readCookie(target.doc, name);
+      if (lastReported === undefined || found !== lastReported) {
+        lastReported = found;
+        postToStreamlit("streamlit:setComponentValue", {
+          value: { token: found, ready: true },
+          dataType: "json"
+        });
+      }
+    }
+    postToStreamlit("streamlit:setFrameHeight", { height: 0 });
+  });
+
+  postToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+  postToStreamlit("streamlit:setFrameHeight", { height: 0 });
+})();
+</script>
+</body>
+</html>
