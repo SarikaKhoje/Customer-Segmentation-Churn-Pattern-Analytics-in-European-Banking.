@@ -15,6 +15,7 @@ from ai_assistant.agent import (
     is_external_ai_enabled,
     run_preset_mcp_query,
 )
+from dashboard.persistence import sync_param_value
 from security.audit import log_audit_event, new_correlation_id, summarize_prompt_metadata
 from security.authz import ROLE_USER, authorize_action, authorize_page
 from security.dataset_store import (
@@ -133,7 +134,8 @@ def _ensure_active_conversation(user_id: str, dataset_id: str) -> tuple[list[dic
     active_id = st.session_state.get("chatbot_active_id")
     conv_ids = [c["conversation_id"] for c in convs]
     if active_id not in conv_ids:
-        active_id = conv_ids[0]
+        qp_chat = str(st.query_params.get("chat") or "").strip()
+        active_id = qp_chat if qp_chat in conv_ids else conv_ids[0]
         st.session_state["chatbot_active_id"] = active_id
         st.session_state["chatbot_suggested_open"] = False
         st.session_state["chatbot_confirm_clear"] = False
@@ -291,6 +293,7 @@ def render_chatbot_page(
     _inject_chatbot_css()
 
     _, active_id = _ensure_active_conversation(user_id=user_id, dataset_id=dataset_id)
+    sync_param_value("chat", active_id)
     messages = get_user_conversation_messages(user_id=user_id, conversation_id=active_id)
 
     pending_prompt = st.session_state.pop("chatbot_pending_prompt", None)

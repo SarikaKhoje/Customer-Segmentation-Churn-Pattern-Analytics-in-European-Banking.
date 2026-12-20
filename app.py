@@ -126,7 +126,6 @@ def _perform_logout(active_session: AuthenticatedSession | None = None) -> None:
     token_to_revoke = st.session_state.get("auth_token") or read_browser_session_cookie()
     DEFAULT_SESSION_MANAGER.logout(token_to_revoke)
     _clear_transient_session_state()
-    clear_dashboard_query_params()
     st.session_state["_just_logged_out"] = True
     st.session_state["_clear_auth_cookie"] = True
 
@@ -180,7 +179,7 @@ def main() -> None:
         just_logged_out = bool(st.session_state.pop("_just_logged_out", False))
         if any(key in st.session_state for key in _TRANSIENT_SESSION_KEYS):
             _clear_transient_session_state()
-        if had_stale_auth:
+        if had_stale_auth or just_logged_out:
             st.session_state["_clear_auth_cookie"] = True
             clear_dashboard_query_params()
             if not just_logged_out:

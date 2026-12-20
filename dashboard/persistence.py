@@ -23,6 +23,7 @@ NAV_AND_FILTER_QUERY_KEYS: tuple[str, ...] = (
     "exp_churn",
     "exp_bal",
     "exp_rows",
+    "chat",
 )
 
 
