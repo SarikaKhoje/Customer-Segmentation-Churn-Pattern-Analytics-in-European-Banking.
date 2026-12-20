@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import sys
@@ -255,6 +256,21 @@ async def _list_tools_async(
         return mcp_tools_to_openai_schemas(tools_list)
 
 
+_CACHED_OPENAI_SCHEMAS_BY_ROLE: dict[str | None, list[dict[str, Any]]] = {}
+
+
+async def call_mcp_tools_on_session(
+    session: ClientSession,
+    calls: list[tuple[str, dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Invoke one or more MCP tools on an already-open ClientSession."""
+    outputs: list[dict[str, Any]] = []
+    for tool_name, arguments in calls:
+        result = await session.call_tool(tool_name, arguments=arguments or {})
+        outputs.append(extract_tool_result_payload(result))
+    return outputs
+
+
 async def _call_tool_batch_async(
     calls: list[tuple[str, dict[str, Any]]],
     dataset_path: str | Path | None = None,
@@ -272,11 +288,36 @@ async def _call_tool_batch_async(
         session_id=session_id,
         dataset_id=dataset_id,
     ) as session:
-        outputs: list[dict[str, Any]] = []
-        for tool_name, arguments in calls:
-            result = await session.call_tool(tool_name, arguments=arguments or {})
-            outputs.append(extract_tool_result_payload(result))
-        return outputs
+        return await call_mcp_tools_on_session(session, calls)
+
+
+def cache_openai_tools(caller_role: str | None, schemas: list[dict[str, Any]]) -> None:
+    """Store a defensive copy of sanitized OpenAI tool schemas in the per-role cache."""
+    _CACHED_OPENAI_SCHEMAS_BY_ROLE[caller_role] = copy.deepcopy(schemas)
+
+
+def get_cached_mcp_tools(
+    dataset_path: str | Path | None = None,
+    caller_role: str | None = None,
+    caller_id: str | None = None,
+    correlation_id: str | None = None,
+    session_id: str | None = None,
+    dataset_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return cached OpenAI tool schemas per role, fetching via MCP stdio once on cold start."""
+    cached = _CACHED_OPENAI_SCHEMAS_BY_ROLE.get(caller_role)
+    if cached is not None:
+        return copy.deepcopy(cached)
+    schemas = list_mcp_tools(
+        dataset_path=dataset_path,
+        caller_role=caller_role,
+        caller_id=caller_id,
+        correlation_id=correlation_id,
+        session_id=session_id,
+        dataset_id=dataset_id,
+    )
+    cache_openai_tools(caller_role, schemas)
+    return schemas
 
 
 def list_mcp_tools(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import AsyncExitStack
 import hashlib
 import json
 import os
@@ -23,8 +25,13 @@ from openai import (
 )
 
 from ai_assistant.mcp_bridge import (
+    _CACHED_OPENAI_SCHEMAS_BY_ROLE,
+    cache_openai_tools,
+    call_mcp_tools_on_session,
     call_mcp_tools_batch,
-    list_mcp_tools,
+    get_cached_mcp_tools,
+    mcp_tools_to_openai_schemas,
+    open_mcp_session,
 )
 from security.authz import authorize_action, authorize_mcp_tool
 from security.crypto import get_secret, validate_tls_endpoint
@@ -611,7 +618,7 @@ class BankingChurnAIAssistant:
         assert last_exc is not None
         raise last_exc
 
-    def _ask_sync(
+    async def _ask_async(
         self,
         question: str,
         history: list[dict[str, str]] | None = None,
@@ -620,16 +627,6 @@ class BankingChurnAIAssistant:
             authorize_action(self.caller_role, "use_ai_assistant")
         client = self._get_client()
         recorded_calls: list[ToolCallRecord] = []
-
-        # Fetch MCP schemas outside the LLM HTTP call so TaskGroup never wraps API errors.
-        openai_tools = list_mcp_tools(
-            dataset_path=self.dataset_path,
-            caller_role=self.caller_role,
-            caller_id=self.caller_id,
-            correlation_id=self.correlation_id,
-            session_id=self.session_id,
-            dataset_id=self.dataset_id,
-        )
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
         for turn in history or []:
@@ -644,67 +641,99 @@ class BankingChurnAIAssistant:
             {"role": "user", "content": _sanitize_prompt_for_external_ai(question)}
         )
 
-        for _ in range(self.max_tool_rounds):
-            completion = self._call_completion_with_retries(
-                client=client,
-                messages=messages,
-                openai_tools=openai_tools,
-            )
-            choice = completion.choices[0].message
-            tool_calls = getattr(choice, "tool_calls", None) or []
-
-            if not tool_calls:
-                return AssistantResponse(
-                    answer=(choice.content or "").strip(),
-                    provider=self.provider,
-                    model=self.model,
-                    tool_calls=recorded_calls,
+        async with AsyncExitStack() as stack:
+            mcp_session: Any = None
+            cached_schemas = _CACHED_OPENAI_SCHEMAS_BY_ROLE.get(self.caller_role)
+            if cached_schemas is not None:
+                openai_tools = get_cached_mcp_tools(caller_role=self.caller_role)
+            else:
+                mcp_session = await stack.enter_async_context(
+                    open_mcp_session(
+                        dataset_path=self.dataset_path,
+                        caller_role=self.caller_role,
+                        caller_id=self.caller_id,
+                        correlation_id=self.correlation_id,
+                        session_id=self.session_id,
+                        dataset_id=self.dataset_id,
+                    )
                 )
-
-            messages.append(_serialize_assistant_message(choice))
-
-            parsed_batch: list[tuple[str, dict[str, Any]]] = []
-            for tc in tool_calls:
+                listed = await mcp_session.list_tools()
+                tools_list = list(listed.tools)
                 if self.caller_role is not None:
-                    authorize_mcp_tool(self.caller_role, tc.function.name)
-                raw_args = tc.function.arguments or "{}"
-                try:
-                    parsed_args = json.loads(raw_args) if raw_args.strip() else {}
-                except json.JSONDecodeError:
-                    parsed_args = {}
-                parsed_batch.append((tc.function.name, parsed_args))
+                    from security.authz import can_invoke_mcp_tool
 
-            results = call_mcp_tools_batch(
-                parsed_batch,
-                dataset_path=self.dataset_path,
-                caller_role=self.caller_role,
-                caller_id=self.caller_id,
-                correlation_id=self.correlation_id,
-                session_id=self.session_id,
-                dataset_id=self.dataset_id,
-            )
+                    tools_list = [
+                        t for t in tools_list if can_invoke_mcp_tool(self.caller_role, t.name)
+                    ]
+                openai_tools = mcp_tools_to_openai_schemas(tools_list)
+                cache_openai_tools(self.caller_role, openai_tools)
 
-            for tc, (tool_name, parsed_args), payload in zip(
-                tool_calls, parsed_batch, results, strict=True
-            ):
-                if _contains_forbidden_pii_keys(payload):
-                    raise ValueError(
-                        f"Blocked outbound payload from '{tool_name}': unexpected PII key detected."
-                    )
-                recorded_calls.append(
-                    ToolCallRecord(
-                        tool_name=tool_name,
-                        arguments=parsed_args,
-                        result=payload,
-                    )
+            for _ in range(self.max_tool_rounds):
+                completion = await asyncio.to_thread(
+                    self._call_completion_with_retries,
+                    client=client,
+                    messages=messages,
+                    openai_tools=openai_tools,
                 )
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": json.dumps(payload),
-                    }
-                )
+                choice = completion.choices[0].message
+                tool_calls = getattr(choice, "tool_calls", None) or []
+
+                if not tool_calls:
+                    return AssistantResponse(
+                        answer=(choice.content or "").strip(),
+                        provider=self.provider,
+                        model=self.model,
+                        tool_calls=recorded_calls,
+                    )
+
+                messages.append(_serialize_assistant_message(choice))
+
+                parsed_batch: list[tuple[str, dict[str, Any]]] = []
+                for tc in tool_calls:
+                    if self.caller_role is not None:
+                        authorize_mcp_tool(self.caller_role, tc.function.name)
+                    raw_args = tc.function.arguments or "{}"
+                    try:
+                        parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                    except json.JSONDecodeError:
+                        parsed_args = {}
+                    parsed_batch.append((tc.function.name, parsed_args))
+
+                if mcp_session is None:
+                    mcp_session = await stack.enter_async_context(
+                        open_mcp_session(
+                            dataset_path=self.dataset_path,
+                            caller_role=self.caller_role,
+                            caller_id=self.caller_id,
+                            correlation_id=self.correlation_id,
+                            session_id=self.session_id,
+                            dataset_id=self.dataset_id,
+                        )
+                    )
+
+                results = await call_mcp_tools_on_session(mcp_session, parsed_batch)
+
+                for tc, (tool_name, parsed_args), payload in zip(
+                    tool_calls, parsed_batch, results, strict=True
+                ):
+                    if _contains_forbidden_pii_keys(payload):
+                        raise ValueError(
+                            f"Blocked outbound payload from '{tool_name}': unexpected PII key detected."
+                        )
+                    recorded_calls.append(
+                        ToolCallRecord(
+                            tool_name=tool_name,
+                            arguments=parsed_args,
+                            result=payload,
+                        )
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": json.dumps(payload),
+                        }
+                    )
 
         return AssistantResponse(
             answer=(
@@ -715,6 +744,13 @@ class BankingChurnAIAssistant:
             model=self.model,
             tool_calls=recorded_calls,
         )
+
+    def _ask_sync(
+        self,
+        question: str,
+        history: list[dict[str, str]] | None = None,
+    ) -> AssistantResponse:
+        return asyncio.run(self._ask_async(question=question, history=history))
 
     def ask(
         self,

@@ -455,3 +455,108 @@ def test_check_ai_provider_connection_states(monkeypatch) -> None:
     assert fail_res["status_label"] == "Connection Failed"
     assert secret not in fail_res["error"]
     assert "[REDACTED]" in fail_res["error"]
+
+
+def test_single_mcp_session_reused_across_multi_round_ask(monkeypatch) -> None:
+    from contextlib import asynccontextmanager
+    from ai_assistant import agent as agent_mod, mcp_bridge as bridge_mod
+
+    bridge_mod._CACHED_OPENAI_SCHEMAS_BY_ROLE.clear()
+    session_open_count = 0
+
+    @asynccontextmanager
+    async def _counting_open_session(**kwargs):
+        nonlocal session_open_count
+        session_open_count += 1
+        async with bridge_mod.open_mcp_session(**kwargs) as session:
+            yield session
+
+    monkeypatch.setattr(agent_mod, "open_mcp_session", _counting_open_session)
+
+    class _MultiRoundCompletions:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def create(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                tc = SimpleNamespace(
+                    id="call_r1",
+                    function=SimpleNamespace(name="get_overall_churn", arguments="{}"),
+                )
+                msg = SimpleNamespace(content="", tool_calls=[tc])
+            elif self.calls == 2:
+                tc = SimpleNamespace(
+                    id="call_r2",
+                    function=SimpleNamespace(name="analyze_geography", arguments="{}"),
+                )
+                msg = SimpleNamespace(content="", tool_calls=[tc])
+            else:
+                msg = SimpleNamespace(content="Overall churn is 20.37%; Germany leads.", tool_calls=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=_MultiRoundCompletions()))
+    assistant = BankingChurnAIAssistant(provider="gemini", api_key="test-key", client=client)
+    resp = assistant.ask("Compare overall churn and geography")
+
+    assert resp.error is None
+    assert len(resp.tool_calls) == 2
+    assert session_open_count == 1  # Single stdio subprocess across list_tools + both tool rounds.
+
+
+def test_mcp_user_dataset_cache_hits_and_respects_restoration() -> None:
+    from mcp_server import tools as mcp_tools
+    from security.auth import create_user_account
+    from security.dataset_store import restore_dataset_for_user, save_and_activate_dataset
+
+    mcp_tools._load_cached_user_dataset.cache_clear()
+    user = create_user_account(
+        full_name="Cache Test User",
+        email="cache_user@bank.eu",
+        password="StrongCache!2026",
+        confirm_password="StrongCache!2026",
+    )
+    df1 = pd.DataFrame(
+        [
+            {
+                "Year": 2025,
+                "CustomerId": 1001,
+                "Surname": "Alpha",
+                "CreditScore": 650,
+                "Geography": "France",
+                "Gender": "Female",
+                "Age": 35,
+                "Tenure": 3,
+                "Balance": 50000.0,
+                "NumOfProducts": 1,
+                "HasCrCard": 1,
+                "IsActiveMember": 1,
+                "EstimatedSalary": 60000.0,
+                "Exited": 1,
+            }
+        ]
+    )
+    df2 = df1.copy()
+    df2["Exited"] = 0
+
+    _, rec1, _ = save_and_activate_dataset(
+        user_id=user["user_id"],
+        file_bytes=df1.to_csv(index=False).encode("utf-8"),
+        original_filename="first.csv",
+    )
+    save_and_activate_dataset(
+        user_id=user["user_id"],
+        file_bytes=df2.to_csv(index=False).encode("utf-8"),
+        original_filename="second.csv",
+    )
+
+    # Multiple loads of active second.csv should hit cache after the first load.
+    mcp_tools.load_validated_dataset(owner_user_id=user["user_id"])
+    mcp_tools.load_validated_dataset(owner_user_id=user["user_id"])
+    info = mcp_tools._load_cached_user_dataset.cache_info()
+    assert info.hits >= 1
+
+    # Restoring first.csv switches active dataset cleanly via live DB check.
+    restore_dataset_for_user(user_id=user["user_id"], dataset_id=rec1.dataset_id)
+    _, meta, _ = mcp_tools.load_validated_dataset(owner_user_id=user["user_id"])
+    assert meta["source_name"] == "first.csv"

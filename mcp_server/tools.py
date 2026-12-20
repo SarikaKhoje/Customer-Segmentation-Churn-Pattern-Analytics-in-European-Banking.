@@ -23,7 +23,7 @@ from security.authz import (
 from security.crypto import EncryptionError, read_encrypted_file
 from security.database import db_connection
 from security.dataset_store import (
-    load_active_dataset_for_user,
+    DatasetRecord,
     load_dataset_by_id_for_user,
 )
 from src.churn_analysis import (
@@ -175,6 +175,23 @@ def _resolve_verified_session_user() -> str | None:
     return env_user_id or None
 
 
+@lru_cache(maxsize=8)
+def _load_cached_user_dataset(
+    owner_user_id: str,
+    dataset_id: str,
+    content_sha256: str,
+    stored_relpath: str,
+    db_path_env: str,
+    datasets_dir_env: str,
+) -> tuple[pd.DataFrame, DatasetRecord, ValidationResult]:
+    """Decrypt, validate, and preprocess an active verified user dataset once per MCP process."""
+    _ = (content_sha256, stored_relpath, db_path_env, datasets_dir_env)
+    return load_dataset_by_id_for_user(
+        user_id=owner_user_id,
+        dataset_id=dataset_id,
+    )
+
+
 def load_validated_dataset(
     dataset_path: str | None = None,
     *,
@@ -188,24 +205,57 @@ def load_validated_dataset(
                 "Access denied: arbitrary dataset_path is not permitted in user-scoped MCP requests."
             )
         requested_ds_id = (dataset_id or os.environ.get(DATASET_ID_ENV_VAR, "")).strip() or None
+        with db_connection() as conn:
+            if requested_ds_id is not None:
+                row = conn.execute(
+                    """
+                    SELECT dataset_id, user_id, is_active, validation_status,
+                           content_sha256, stored_relpath
+                    FROM datasets
+                    WHERE dataset_id = ?
+                    """,
+                    (requested_ds_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT dataset_id, user_id, is_active, validation_status,
+                           content_sha256, stored_relpath
+                    FROM datasets
+                    WHERE user_id = ? AND is_active = 1 AND validation_status = 'valid'
+                    LIMIT 1
+                    """,
+                    (owner_user_id,),
+                ).fetchone()
+
         if requested_ds_id is not None:
-            processed_df, record, validation = load_dataset_by_id_for_user(
-                user_id=owner_user_id,
-                dataset_id=requested_ds_id,
-            )
-            authorize_resource_ownership(owner_user_id, record.user_id, resource_label="dataset")
-            if not record.is_active:
+            if row is None:
+                raise AuthorizationError(
+                    "Access denied: requested dataset was not found for your account."
+                )
+            authorize_resource_ownership(owner_user_id, str(row["user_id"]), resource_label="dataset")
+            if int(row["is_active"]) != 1:
                 raise AuthorizationError(
                     "Access denied: MCP queries may run only against your active dataset."
                 )
-        else:
-            loaded = load_active_dataset_for_user(owner_user_id)
-            if loaded is None:
-                raise DataLoadError(
-                    "No active validated dataset found for your account. "
-                    "Upload or restore a dataset first."
+            if str(row["validation_status"]) != "valid" or not row["stored_relpath"]:
+                raise ValueError(
+                    "Selected dataset failed validation and cannot be activated or queried."
                 )
-            processed_df, record, validation = loaded
+        elif row is None:
+            raise DataLoadError(
+                "No active validated dataset found for your account. "
+                "Upload or restore a dataset first."
+            )
+
+        processed_df, record, validation = _load_cached_user_dataset(
+            owner_user_id,
+            str(row["dataset_id"]),
+            str(row["content_sha256"]),
+            str(row["stored_relpath"]),
+            os.environ.get("CHURN_DB_PATH", ""),
+            os.environ.get("CHURN_USER_DATASETS_DIR", ""),
+        )
 
         metadata = {
             "source_name": record.original_filename,
