@@ -5,6 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
+from dashboard.persistence import init_multiselect_from_query_param, sync_multiselect_param
 from dashboard.theme import mask_customer_id
 from security.audit import log_audit_event
 from security.authz import ROLE_USER, authorize_action, authorize_page, can_perform_action
@@ -31,28 +32,40 @@ def render_customer_explorer_page(
     f1, f2, f3 = st.columns(3)
     with f1:
         geo_options = sorted(df["Geography"].unique().tolist())
-        selected_geos = st.multiselect("Geography", options=geo_options, default=geo_options)
+        init_multiselect_from_query_param("exp_geo_ms", "exp_geo", geo_options)
+        selected_geos = st.multiselect("Geography", options=geo_options, key="exp_geo_ms")
+        sync_multiselect_param("exp_geo", selected_geos, geo_options)
 
         gender_options = sorted(df["Gender"].unique().tolist())
-        selected_genders = st.multiselect("Gender", options=gender_options, default=gender_options)
+        init_multiselect_from_query_param("exp_gen_ms", "exp_gen", gender_options)
+        selected_genders = st.multiselect("Gender", options=gender_options, key="exp_gen_ms")
+        sync_multiselect_param("exp_gen", selected_genders, gender_options)
 
     with f2:
         age_options = [grp for grp in AGE_SEGMENT_ORDER if grp in set(df["age_group"].astype(str))]
-        selected_ages = st.multiselect("Age Group", options=age_options, default=age_options)
+        init_multiselect_from_query_param("exp_age_ms", "exp_age", age_options)
+        selected_ages = st.multiselect("Age Group", options=age_options, key="exp_age_ms")
+        sync_multiselect_param("exp_age", selected_ages, age_options)
 
         tenure_options = [
             seg for seg in TENURE_SEGMENT_ORDER if seg in set(df["tenure_segment"].astype(str))
         ]
-        selected_tenures = st.multiselect("Tenure Segment", options=tenure_options, default=tenure_options)
+        init_multiselect_from_query_param("exp_ten_ms", "exp_ten", tenure_options)
+        selected_tenures = st.multiselect("Tenure Segment", options=tenure_options, key="exp_ten_ms")
+        sync_multiselect_param("exp_ten", selected_tenures, tenure_options)
 
     with f3:
         churn_options = ["Churned", "Retained"]
-        selected_churn = st.multiselect("Churn Status", options=churn_options, default=churn_options)
+        init_multiselect_from_query_param("exp_churn_ms", "exp_churn", churn_options)
+        selected_churn = st.multiselect("Churn Status", options=churn_options, key="exp_churn_ms")
+        sync_multiselect_param("exp_churn", selected_churn, churn_options)
 
         bal_options = [
             seg for seg in BALANCE_SEGMENT_ORDER if seg in set(df["balance_segment"].astype(str))
         ]
-        selected_balances = st.multiselect("Balance Segment", options=bal_options, default=bal_options)
+        init_multiselect_from_query_param("exp_bal_ms", "exp_bal", bal_options)
+        selected_balances = st.multiselect("Balance Segment", options=bal_options, key="exp_bal_ms")
+        sync_multiselect_param("exp_bal", selected_balances, bal_options)
 
     filtered = df[
         df["Geography"].isin(selected_geos)

@@ -6,6 +6,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from dashboard.persistence import init_bool_from_query_param, sync_param_value
 from dashboard.theme import CHURN_COLOR_MAP, COLORS, apply_banking_theme
 from src.financial_analysis import get_financial_analysis
 
@@ -39,15 +40,17 @@ def render_financial_page(df: pd.DataFrame) -> None:
         delta_color="off",
     )
 
+    init_bool_from_query_param("fin_exclude_zero", "fin_ez", default=True)
     exclude_zero = st.checkbox(
         f"Exclude zero-balance accounts ({fin['zero_balance_customers']:,} customers) "
         "from balance distribution chart",
-        value=True,
+        key="fin_exclude_zero",
         help=(
             "Separating zero-balance accounts prevents the spike at 0 "
             "from compressing positive balance tiers."
         ),
     )
+    sync_param_value("fin_ez", "1" if exclude_zero else "0")
     bal_plot_df = df[df["Balance"] > 0] if exclude_zero else df
 
     c1, c2 = st.columns(2)

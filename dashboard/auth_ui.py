@@ -8,6 +8,7 @@ import textwrap
 
 import streamlit as st
 
+from dashboard.persistence import emit_browser_cookie_script, read_browser_session_cookie
 from dashboard.theme import STREAMLIT_CHROME_HIDE_CSS
 from security.audit import log_audit_event, new_correlation_id
 from security.auth import (
@@ -329,6 +330,9 @@ def _render_login_form(on_login_clear: Callable[[], None] | None = None) -> None
             )
             st.session_state["auth_token"] = session.token
             st.session_state["session_correlation_id"] = corr_id
+            st.session_state["_sync_auth_cookie"] = True
+            st.session_state.pop("_clear_auth_cookie", None)
+            st.session_state.pop("_just_logged_out", None)
             st.session_state.pop("login_password", None)
             st.rerun()
 
@@ -577,3 +581,5 @@ def render_auth_screens(on_login_clear: Callable[[], None] | None = None) -> Non
         '</div>',
         unsafe_allow_html=True,
     )
+    if st.session_state.pop("_clear_auth_cookie", False) or read_browser_session_cookie():
+        emit_browser_cookie_script(None, 0)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import time
 
 import streamlit as st
 
@@ -15,6 +16,12 @@ from dashboard.engagement import render_engagement_page
 from dashboard.financial import render_financial_page
 from dashboard.geography import render_geography_page
 from dashboard.overview import render_overview_page
+from dashboard.persistence import (
+    clear_dashboard_query_params,
+    emit_browser_cookie_script,
+    read_browser_session_cookie,
+    resolve_navigation_page,
+)
 from dashboard.segmentation import render_segmentation_page
 from dashboard.sidebar import (
     inject_sidebar_css,
@@ -68,6 +75,9 @@ DASHBOARD_PAGES = {
 _TRANSIENT_SESSION_KEYS: tuple[str, ...] = (
     "auth_token",
     "session_correlation_id",
+    "nav_page_radio",
+    "_last_qp_page",
+    "_sync_auth_cookie",
     "last_processed_upload_sig",
     "upload_flash_success",
     "upload_rejection_errors",
@@ -112,8 +122,12 @@ def _perform_logout(active_session: AuthenticatedSession | None = None) -> None:
             outcome="success",
             correlation_id=st.session_state.get("session_correlation_id"),
         )
-    DEFAULT_SESSION_MANAGER.logout(st.session_state.get("auth_token"))
+    token_to_revoke = st.session_state.get("auth_token") or read_browser_session_cookie()
+    DEFAULT_SESSION_MANAGER.logout(token_to_revoke)
     _clear_transient_session_state()
+    clear_dashboard_query_params()
+    st.session_state["_just_logged_out"] = True
+    st.session_state["_clear_auth_cookie"] = True
 
 
 def _render_empty_dataset_state(active_session: AuthenticatedSession) -> None:
@@ -154,17 +168,30 @@ def main() -> None:
     """Entry point for the multi-user European Banking Churn Analytics platform."""
     bootstrap_users_from_env()
 
+    cookie_token = read_browser_session_cookie()
+    candidate_token = st.session_state.get("auth_token") or cookie_token
     active_session: AuthenticatedSession | None = DEFAULT_SESSION_MANAGER.validate_token(
-        st.session_state.get("auth_token")
+        candidate_token
     )
     if active_session is None:
         had_auth_token = "auth_token" in st.session_state
+        had_stale_auth = had_auth_token or (cookie_token is not None)
+        just_logged_out = bool(st.session_state.pop("_just_logged_out", False))
         if any(key in st.session_state for key in _TRANSIENT_SESSION_KEYS):
             _clear_transient_session_state()
-        if had_auth_token:
-            st.warning("Your session has expired or is invalid. Please sign in again.")
+        if had_stale_auth:
+            st.session_state["_clear_auth_cookie"] = True
+            clear_dashboard_query_params()
+            if not just_logged_out:
+                st.warning("Your session has expired or is invalid. Please sign in again.")
         render_auth_screens(on_login_clear=_clear_transient_session_state)
         st.stop()
+
+    st.session_state["auth_token"] = active_session.token
+    st.session_state.setdefault("session_correlation_id", active_session.session_id[:12])
+    if st.session_state.pop("_sync_auth_cookie", False):
+        remaining_ttl = max(60, int(active_session.expires_at - time.time()))
+        emit_browser_cookie_script(active_session.token, remaining_ttl)
 
     inject_custom_css()
     inject_sidebar_css()
@@ -288,12 +315,7 @@ def main() -> None:
     with st.sidebar:
         render_sidebar_section_label("Analytics Navigation")
     allowed_pages = get_allowed_pages(active_session.role, list(DASHBOARD_PAGES.keys()))
-    selected_page = st.sidebar.radio(
-        "Analytics View",
-        options=allowed_pages,
-        index=0,
-        label_visibility="collapsed",
-    )
+    selected_page = resolve_navigation_page(allowed_pages)
 
     try:
         authorize_page(active_session.role, selected_page)

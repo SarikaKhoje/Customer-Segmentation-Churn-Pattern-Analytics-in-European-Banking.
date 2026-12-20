@@ -6,6 +6,11 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from dashboard.persistence import (
+    init_int_from_query_param,
+    init_select_from_query_param,
+    sync_param_value,
+)
 from dashboard.theme import COLORS, apply_banking_theme
 from src.preprocessing import get_segmentation_documentation
 from src.segmentation import (
@@ -31,11 +36,14 @@ def render_segmentation_page(df: pd.DataFrame) -> None:
                 st.write(f"- `{key}`: {val}")
 
     all_segments = analyze_all_single_segments(df)
+    dim_options = list(SEGMENT_DIMENSIONS.keys())
+    init_select_from_query_param("seg_dim_select", "seg_dim", dim_options, dim_options[0])
     selected_dim = st.selectbox(
         "Select Segmentation Dimension",
-        options=list(SEGMENT_DIMENSIONS.keys()),
-        index=0,
+        options=dim_options,
+        key="seg_dim_select",
     )
+    sync_param_value("seg_dim", selected_dim)
     seg_df = all_segments[selected_dim]
 
     if not seg_df.empty:
@@ -123,13 +131,25 @@ def render_segmentation_page(df: pd.DataFrame) -> None:
     )
     s1, s2 = st.columns(2)
     with s1:
+        init_int_from_query_param("seg_min_cohort", "seg_min", min_val=10, max_val=100, default=30)
         min_cohort = st.slider(
-            "Minimum Cohort Size (Customers)", min_value=10, max_value=100, value=30, step=5
+            "Minimum Cohort Size (Customers)",
+            min_value=10,
+            max_value=100,
+            step=5,
+            key="seg_min_cohort",
         )
+        sync_param_value("seg_min", min_cohort)
     with s2:
+        init_int_from_query_param("seg_top_n", "seg_top", min_val=5, max_val=20, default=10)
         top_n = st.slider(
-            "Number of Top Cohorts to Display", min_value=5, max_value=20, value=10, step=5
+            "Number of Top Cohorts to Display",
+            min_value=5,
+            max_value=20,
+            step=5,
+            key="seg_top_n",
         )
+        sync_param_value("seg_top", top_n)
 
     composite_df = get_top_risk_segments(df, top_n=top_n, min_customers=min_cohort)
     if composite_df.empty:
