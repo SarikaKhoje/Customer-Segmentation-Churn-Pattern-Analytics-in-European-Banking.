@@ -8,6 +8,7 @@ import textwrap
 
 import streamlit as st
 
+from dashboard.theme import STREAMLIT_CHROME_HIDE_CSS
 from security.audit import log_audit_event, new_correlation_id
 from security.auth import (
     DEFAULT_SESSION_MANAGER,
@@ -38,17 +39,13 @@ def clear_auth_ui_state() -> None:
 
 def inject_auth_css() -> None:
     """Apply FinTech deep-midnight canvas and single elevated card styling."""
-    css = textwrap.dedent(
+    auth_css = textwrap.dedent(
         """
-        <style>
         /* Hide sidebar & chrome before authentication */
         [data-testid="stSidebar"],
         [data-testid="collapsedControl"],
         [data-testid="stSidebarCollapsedControl"] {
             display: none !important;
-        }
-        header[data-testid="stHeader"] {
-            background: transparent !important;
         }
         /* Deep FinTech Midnight-to-Obsidian Canvas */
         html,
@@ -270,9 +267,9 @@ def inject_auth_css() -> None:
             color: #7E90A9 !important;
             margin-top: 1.1rem;
         }
-        </style>
         """
     ).strip()
+    css = f"<style>\n{STREAMLIT_CHROME_HIDE_CSS}\n{auth_css}\n</style>"
     st.markdown(css, unsafe_allow_html=True)
 
 

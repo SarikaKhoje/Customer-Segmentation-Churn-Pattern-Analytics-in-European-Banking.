@@ -9,6 +9,7 @@ font = "sans serif"
 [server]
 maxUploadSize = 25
 headless = true
+
 [client]
 toolbarMode = "minimal"
 showErrorDetails = false

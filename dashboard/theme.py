@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import textwrap
+
 import plotly.graph_objects as go
 import streamlit as st
 
@@ -63,11 +65,31 @@ def apply_banking_theme(
     return fig
 
 
+STREAMLIT_CHROME_HIDE_CSS = textwrap.dedent(
+    """
+    header[data-testid="stHeader"] {
+        background: transparent !important;
+    }
+    [data-testid="stToolbarActions"],
+    [data-testid="stDeployButton"],
+    .stDeployButton,
+    [data-testid="stMainMenu"],
+    #MainMenu,
+    [data-testid="stDecoration"],
+    footer,
+    [class*="viewerBadge"],
+    [data-testid="manage-app-button"] {
+        display: none !important;
+        visibility: hidden !important;
+    }
+    """
+).strip()
+
+
 def inject_custom_css() -> None:
-    """Inject lightweight CSS for clean KPI cards and structured section headers."""
-    st.markdown(
+    """Inject lightweight CSS for KPI cards and hide unnecessary default Streamlit chrome."""
+    body_css = textwrap.dedent(
         """
-        <style>
         .block-container {
             padding-top: 1.5rem;
             padding-bottom: 2rem;
@@ -86,10 +108,10 @@ def inject_custom_css() -> None:
         [data-testid="stMetricValue"] {
             color: #0F172A;
         }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
+        """
+    ).strip()
+    css = f"<style>\n{STREAMLIT_CHROME_HIDE_CSS}\n{body_css}\n</style>"
+    st.markdown(css, unsafe_allow_html=True)
 
 
 def mask_customer_id(customer_id: int | str) -> str:

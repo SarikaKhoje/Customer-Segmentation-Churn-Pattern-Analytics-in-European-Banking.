@@ -176,3 +176,44 @@ def test_fintech_sidebar_renders_brand_user_profile_and_dataset_cards(
     assert "bank_customers.csv" in active_sidebar_html
     assert "Active Dataset" in active_sidebar_html
     assert "10,000" in active_sidebar_html
+
+
+def test_streamlit_cloud_branding_and_toolbar_hidden_cleanly(seed_default_user: dict) -> None:
+    from pathlib import Path
+    import toml
+    from dashboard.theme import STREAMLIT_CHROME_HIDE_CSS
+
+    parsed_cfg = toml.loads(Path(".streamlit/config.toml").read_text(encoding="utf-8"))
+    assert parsed_cfg["client"]["toolbarMode"] == "minimal"
+    assert parsed_cfg["client"]["showErrorDetails"] is False
+    assert '[data-testid="stElementToolbar"]' not in STREAMLIT_CHROME_HIDE_CSS
+    assert '[data-testid="collapsedControl"]' not in STREAMLIT_CHROME_HIDE_CSS
+
+    # Auth screen hides Fork/GitHub/Deploy/menu/footer chrome.
+    at_auth = AppTest.from_file("app.py", default_timeout=25).run()
+    auth_css = "\n".join(el.value for el in at_auth.markdown)
+    for selector in (
+        '[data-testid="stToolbarActions"]',
+        '[data-testid="stDeployButton"]',
+        '[data-testid="stMainMenu"]',
+        "#MainMenu",
+        '[data-testid="stDecoration"]',
+        '[class*="viewerBadge"]',
+        '[data-testid="manage-app-button"]',
+    ):
+        assert selector in auth_css
+
+    # Authenticated dashboard hides Community Cloud/toolbar branding while preserving custom controls.
+    import_sample_dataset_for_user(user_id=seed_default_user["user_id"])
+    at_dash = _login_as("user1@bank.eu", "StrongUser!2026")
+    dash_css = "\n".join(el.value for el in at_dash.markdown)
+    for selector in (
+        '[data-testid="stToolbarActions"]',
+        '[data-testid="stDeployButton"]',
+        '[data-testid="stMainMenu"]',
+        "#MainMenu",
+        '[data-testid="stDecoration"]',
+        '[class*="viewerBadge"]',
+        '[data-testid="manage-app-button"]',
+    ):
+        assert selector in dash_css
