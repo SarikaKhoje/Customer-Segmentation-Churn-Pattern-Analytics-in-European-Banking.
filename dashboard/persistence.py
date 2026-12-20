@@ -83,6 +83,56 @@ def read_browser_cookie_via_bridge() -> str | None:
     return invoke_browser_cookie_bridge("read", key="ebca_cookie_bridge_read")
 
 
+def is_cookie_bridge_ready() -> bool:
+    """Return True once the browser cookie bridge has reported its initial read state."""
+    raw = st.session_state.get("ebca_cookie_bridge_read")
+    return isinstance(raw, dict) and bool(raw.get("ready"))
+
+
+def is_live_browser_session() -> bool:
+    """Return True when executing for a real browser client rather than headless AppTest."""
+    try:
+        return bool(str(st.context.headers.get("User-Agent") or "").strip())
+    except Exception:
+        return False
+
+
+def render_session_restore_placeholder() -> None:
+    """Render a minimal dark transition state while awaiting the initial cookie bridge read."""
+    st.markdown(
+        """
+        <style>
+        [data-testid="stSidebar"],
+        [data-testid="collapsedControl"],
+        [data-testid="stSidebarCollapsedControl"] { display: none !important; }
+        html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
+            background-color: #070A12 !important;
+            color: #DCE5F2 !important;
+        }
+        div:has(> iframe[height="0"]) {
+            position: fixed !important; width: 1px !important; height: 1px !important;
+            overflow: hidden !important; opacity: 0 !important; pointer-events: none !important;
+        }
+        .ebca-restore-wrap {
+            max-width: 360px; margin: 28vh auto 0 auto; text-align: center;
+            padding: 1.5rem 1.8rem; border-radius: 16px;
+            background: #0E1525; border: 1px solid rgba(120, 175, 255, 0.2);
+            color: #DCE5F2; font-family: Inter, Segoe UI, sans-serif;
+        }
+        </style>
+        <div class="ebca-restore-wrap">
+            <div style="font-weight:700;font-size:1.02rem;color:#FFFFFF;">
+                European Banking Analytics
+            </div>
+            <div style="font-size:0.86rem;color:#9FB0C7;margin-top:0.35rem;">
+                Restoring your workspace...
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def emit_browser_cookie_script(token: str | None, max_age_seconds: int = 0) -> None:
     """Sync or clear the signed session cookie in the browser for F5 refresh continuity."""
     encoded_name = json.dumps(AUTH_COOKIE_NAME)

@@ -22,8 +22,11 @@ from dashboard.persistence import (
     emit_browser_cookie_script,
     init_navigation_state,
     invoke_browser_cookie_bridge,
+    is_cookie_bridge_ready,
+    is_live_browser_session,
     read_browser_cookie_via_bridge,
     read_browser_session_cookie,
+    render_session_restore_placeholder,
     resolve_navigation_page,
 )
 from dashboard.segmentation import render_segmentation_page
@@ -199,6 +202,17 @@ def main() -> None:
         had_auth_token = "auth_token" in st.session_state
         had_stale_auth = had_auth_token or (cookie_token is not None) or (bridge_token is not None)
         just_logged_out = bool(st.session_state.pop("_just_logged_out", False))
+        has_reset_token = bool(str(st.query_params.get("reset_token") or "").strip())
+        if (
+            not had_stale_auth
+            and not just_logged_out
+            and not st.session_state.get("_clear_auth_cookie")
+            and not has_reset_token
+            and is_live_browser_session()
+            and not is_cookie_bridge_ready()
+        ):
+            render_session_restore_placeholder()
+            st.stop()
         if any(key in st.session_state for key in _TRANSIENT_SESSION_KEYS):
             _clear_transient_session_state()
         if had_stale_auth or just_logged_out:
