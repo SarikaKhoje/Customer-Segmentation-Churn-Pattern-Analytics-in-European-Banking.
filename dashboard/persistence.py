@@ -48,29 +48,41 @@ def emit_browser_cookie_script(token: str | None, max_age_seconds: int = 0) -> N
         const name = {encoded_name};
         const value = {encoded_val};
         const ttl = {ttl};
+        function applyCookie(doc, proto) {{
+            const isHttps = proto === "https:";
+            if (!value || ttl <= 0) {{
+                if (isHttps) {{
+                    doc.cookie = name + "=; Path=/; Max-Age=0; SameSite=None; Secure; Partitioned";
+                    doc.cookie = name + "=; Path=/; Max-Age=0; SameSite=None; Secure";
+                    doc.cookie = name + "=; Path=/; Max-Age=0; SameSite=Lax; Secure";
+                }}
+                doc.cookie = name + "=; Path=/; Max-Age=0; SameSite=Lax";
+                return;
+            }}
+            const encoded = name + "=" + encodeURIComponent(value) + "; Path=/; Max-Age=" + ttl;
+            if (isHttps) {{
+                doc.cookie = encoded + "; SameSite=None; Secure; Partitioned";
+                if (!doc.cookie.includes(name + "=")) {{
+                    doc.cookie = encoded + "; SameSite=None; Secure";
+                }}
+                if (!doc.cookie.includes(name + "=")) {{
+                    doc.cookie = encoded + "; SameSite=Lax; Secure";
+                }}
+            }} else {{
+                doc.cookie = encoded + "; SameSite=Lax";
+            }}
+        }}
         try {{
-            const targetDoc = (window.parent && window.parent.document) ? window.parent.document : document;
+            const targetDoc = (window.parent && window.parent.document)
+                ? window.parent.document
+                : document;
             const proto = (window.parent && window.parent.location)
                 ? window.parent.location.protocol
                 : window.location.protocol;
-            const isHttps = proto === "https:";
-            const sameSite = isHttps ? "; SameSite=None; Secure" : "; SameSite=Lax";
-            if (!value || ttl <= 0) {{
-                targetDoc.cookie = name + "=; Path=/; Max-Age=0" + sameSite;
-            }} else {{
-                targetDoc.cookie = (
-                    name + "=" + encodeURIComponent(value) + "; Path=/; Max-Age=" + ttl + sameSite
-                );
-            }}
+            applyCookie(targetDoc, proto);
         }} catch (e) {{
             try {{
-                if (!value || ttl <= 0) {{
-                    document.cookie = name + "=; Path=/; Max-Age=0; SameSite=Lax";
-                }} else {{
-                    document.cookie = (
-                        name + "=" + encodeURIComponent(value) + "; Path=/; Max-Age=" + ttl + "; SameSite=Lax"
-                    );
-                }}
+                applyCookie(document, window.location.protocol);
             }} catch (_) {{}}
         }}
     }})();

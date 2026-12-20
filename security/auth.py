@@ -243,7 +243,22 @@ def _get_session_secret() -> bytes:
     env_secret = get_secret(SESSION_SECRET_ENV_VAR)
     if env_secret:
         return env_secret.encode("utf-8")
-    return _PROCESS_SESSION_SECRET
+    try:
+        key_file = resolve_db_path().parent / ".session_hmac.key"
+        if key_file.exists():
+            raw_hex = key_file.read_text(encoding="utf-8").strip()
+            if len(raw_hex) >= 32:
+                return raw_hex.encode("utf-8")
+        key_file.parent.mkdir(parents=True, exist_ok=True)
+        generated_hex = secrets.token_hex(32)
+        key_file.write_text(generated_hex, encoding="utf-8")
+        try:
+            os.chmod(key_file, 0o600)
+        except OSError:
+            pass
+        return generated_hex.encode("utf-8")
+    except Exception:
+        return _PROCESS_SESSION_SECRET
 
 
 def _get_session_ttl_seconds() -> int:

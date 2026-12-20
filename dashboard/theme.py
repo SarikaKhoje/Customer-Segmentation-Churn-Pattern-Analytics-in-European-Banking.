@@ -83,9 +83,15 @@ STREAMLIT_CHROME_HIDE_CSS = textwrap.dedent(
         visibility: hidden !important;
     }
     div:has(> iframe[height="0"]) {
-        display: none !important;
+        position: fixed !important;
+        width: 1px !important;
+        height: 1px !important;
+        overflow: hidden !important;
+        opacity: 0 !important;
+        pointer-events: none !important;
         margin: 0 !important;
         padding: 0 !important;
+        border: 0 !important;
     }
     """
 ).strip()
